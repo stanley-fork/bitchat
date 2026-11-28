@@ -25,6 +25,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
+    var sendReadReceiptsEnabled = true
     var nickname = "me"
     var activeChannel: ChannelID = .mesh
     var nostrKeyMapping: [PeerID: String] = [:]
@@ -120,10 +121,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         }
     }
 
-    func privateChat(_ peerID: PeerID, containsMessageWithID messageID: String) -> Bool {
-        privateChats[peerID]?.contains { $0.id == messageID } == true
-    }
-
     // Peers & identity
     var myPeerID = PeerID(str: "0011223344556677")
     var nicknamesByPeerID: [PeerID: String] = [:]
@@ -168,6 +165,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     // Routing & acknowledgements
     private(set) var routedPrivateMessages: [(content: String, peerID: PeerID, messageID: String)] = []
     private(set) var meshReadReceipts: [(messageID: String, peerID: PeerID)] = []
+    var routeReadReceiptResult = true
     private(set) var geoPrivateMessages: [(content: String, recipientHex: String, messageID: String)] = []
     private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String)] = []
     private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
@@ -193,6 +191,12 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
             deliveredMessageIDs.append(messageID)
         }
         return cleared
+    }
+
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
+        meshReadReceipts.append((receipt.originalMessageID, peerID))
+        return routeReadReceiptResult
     }
 
     func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
@@ -366,8 +370,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let senderPubkey = "feedface00112233"
         context.displayNamesByPubkey[senderPubkey] = "alice#1234"
         context.privateChats[convKey] = [
-            makeIncomingMessage(id: "mine-1", sender: "me"),
-            makeIncomingMessage(id: "mine-2", sender: "me")
+            makeIncomingMessage(id: "mine-1", sender: "me", senderPeerID: context.myPeerID),
+            makeIncomingMessage(id: "mine-2", sender: "me", senderPeerID: context.myPeerID)
         ]
 
         coordinator.handleDelivered(
@@ -405,8 +409,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.displayNamesByPubkey[senderPubkey] = "alice"
         context.selectedPrivateChatPeer = shortPeerID
         context.privateChats[shortPeerID] = [
-            makeIncomingMessage(id: "mine-short-1", sender: "me"),
-            makeIncomingMessage(id: "mine-short-2", sender: "me")
+            makeIncomingMessage(id: "mine-short-1", sender: "me", senderPeerID: context.myPeerID),
+            makeIncomingMessage(id: "mine-short-2", sender: "me", senderPeerID: context.myPeerID)
         ]
         context.queuedMessageIDsByPeerID[shortPeerID] = ["mine-short-1", "mine-short-2"]
 
@@ -435,7 +439,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let stablePeerID = PeerID(hexData: Data(repeating: 0xC1, count: 32))
         let unrelatedPeerID = PeerID(str: "1111222233334444")
         context.privateChats[unrelatedPeerID] = [
-            makeIncomingMessage(id: "collision", sender: "me")
+            makeIncomingMessage(id: "collision", sender: "me", senderPeerID: context.myPeerID)
         ]
         context.queuedMessageIDsByPeerID[unrelatedPeerID] = ["collision"]
 
@@ -1132,19 +1136,109 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func nostrReceipts_rejectBlockedSenderAndNonOutgoingMessagesAndPreferFavoriteNickname() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xE1, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let senderPubkey = "feedface00112233"
+        context.displayNamesByPubkey[senderPubkey] = "anon#2233"
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey,
+            nickname: "Alice"
+        )
+        let outgoing = BitchatMessage(
+            id: "out-1",
+            sender: "me",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "Alice",
+            senderPeerID: context.myPeerID,
+            deliveryStatus: .sent
+        )
+        let incoming = makeIncomingMessage(
+            id: "in-1",
+            sender: "Alice",
+            content: "reply",
+            senderPeerID: stablePeerID
+        )
+        context.privateChats[stablePeerID] = [outgoing, incoming]
+
+        // Blocked sender cannot mutate delivery/read status.
+        context.blockedNostrPubkeys = [senderPubkey]
+        coordinator.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data("out-1".utf8)),
+            senderPubkey: senderPubkey,
+            convKey: stablePeerID
+        )
+        #expect(context.privateChats[stablePeerID]?.first?.deliveryStatus == .sent)
+
+        // Unblocked sender cannot forge a read receipt against their own incoming message.
+        context.blockedNostrPubkeys = []
+        coordinator.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data("in-1".utf8)),
+            senderPubkey: senderPubkey,
+            convKey: stablePeerID
+        )
+        #expect(!isRead(context.privateChats[stablePeerID]?.last?.deliveryStatus, by: "Alice"))
+        #expect(!isRead(context.privateChats[stablePeerID]?.last?.deliveryStatus, by: "anon#2233"))
+
+        // Valid outgoing message uses favorite nickname ("Alice"), not "anon#2233".
+        coordinator.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data("out-1".utf8)),
+            senderPubkey: senderPubkey,
+            convKey: stablePeerID
+        )
+        #expect(isRead(context.privateChats[stablePeerID]?.first?.deliveryStatus, by: "Alice"))
+    }
+
+    @Test @MainActor
+    func handlePrivateMessage_sendReadReceiptsDisabledAndUnroutableMeshRetry() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let peerID = PeerID(str: "0102030405060708")
+        context.selectedPrivateChatPeer = peerID
+
+        // Disabled read receipts: viewing suppresses unread/notification, sends no receipt.
+        context.sendReadReceiptsEnabled = false
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "pm-muted-rr", senderPeerID: peerID))
+        #expect(context.meshReadReceipts.isEmpty)
+        #expect(!context.sentReadReceipts.contains("pm-muted-rr"))
+        #expect(!context.unreadPrivateMessages.contains(peerID))
+
+        // Enabled read receipts but router reports unroutable (e.g. courier mail with peer offline):
+        // must not mark sent so a later read scan retries once a route returns.
+        context.sendReadReceiptsEnabled = true
+        context.routeReadReceiptResult = false
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "pm-unroutable-live", senderPeerID: peerID))
+        #expect(context.meshReadReceipts.map(\.messageID) == ["pm-unroutable-live"])
+        #expect(!context.sentReadReceipts.contains("pm-unroutable-live"))
+    }
+
+    @Test @MainActor
     func handleFavoriteNotification_persistsAndAnnouncesTransitionsOnly() async throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
         let noiseKey = Data(repeating: 0xAB, count: 32)
+        let signingKey = Data(repeating: 0xBC, count: 32)
         let peerID = PeerID(hexData: noiseKey)
-        let aliceNpub = try NostrIdentity.generate().npub
+        let aliceIdentity = try NostrIdentity.generate()
+        let signedInvite = try #require(FriendInvite.makeSigned(
+            nickname: "alice",
+            noisePublicKey: noiseKey,
+            signingPublicKey: signingKey,
+            nostrIdentity: aliceIdentity
+        ))
+        let signedPayload = signedInvite.favoriteAcceptancePayload()
 
-        // First [FAVORITED] flips theyFavoritedUs: store write + announcement.
-        coordinator.handleFavoriteNotification("[FAVORITED]:\(aliceNpub)", from: peerID, senderNickname: "alice")
+        // First signed mesh [FAVORITED] flips theyFavoritedUs and binds the verified npub.
+        coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 1)
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
-        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceNpub)
+        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
         #expect(context.meshOnlySystemMessages == ["alice favorited you"])
 
         // Same state again: store write still happens, but no repeat announcement.
@@ -1152,7 +1246,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             noiseKey: noiseKey,
             theyFavoritedUs: true
         )
-        coordinator.handleFavoriteNotification("[FAVORITED]:\(aliceNpub)", from: peerID, senderNickname: "alice")
+        coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 2)
         #expect(context.meshOnlySystemMessages == ["alice favorited you"])
 
@@ -1163,13 +1257,15 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func handleFavoriteNotification_rejectsSpoofedAndHijackedNpubs() async throws {
+    func handleFavoriteNotification_rejectsUnauthenticatedMeshAndSpoofedNostrNpubs() async throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
         let aliceKey = Data(repeating: 0xA1, count: 32)
         let bobKey = Data(repeating: 0xB2, count: 32)
+        let signingKey = Data(repeating: 0xC3, count: 32)
         let aliceIdentity = try NostrIdentity.generate()
         let bobIdentity = try NostrIdentity.generate()
+        let victimIdentity = try NostrIdentity.generate()
         context.favoriteNoiseKeysByNostrKey[bobIdentity.npub] = bobKey
 
         // Over Nostr: Alice cannot claim Bob's npub (mismatched with NIP-17 senderPubkey).
@@ -1181,15 +1277,49 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(context.peerFavoritedUsUpdates.isEmpty)
 
-        // Over BLE: Alice cannot hijack Bob's already-bound npub — favorite still
-        // records, but the hijacked npub is stripped.
+        // Over BLE mesh: an unsigned bare [FAVORITED]:<victim_npub> must NEVER
+        // bind even an unbound victim npub; theyFavoritedUs still updates for
+        // legacy 1.x mesh compatibility, with nostrPublicKey == nil.
         coordinator.handleFavoriteNotification(
-            "[FAVORITED]:\(bobIdentity.npub)",
+            "[FAVORITED]:\(victimIdentity.npub)",
             from: PeerID(hexData: aliceKey),
             senderNickname: "alice"
         )
         #expect(context.peerFavoritedUsUpdates.count == 1)
-        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == nil)
+        #expect(context.peerFavoritedUsUpdates.last?.favorited == true)
+        #expect(context.peerFavoritedUsUpdates.last?.nostrPublicKey == nil)
+
+        // Over BLE mesh: replaying a valid signed bundle belonging to a
+        // DIFFERENT Noise key must not bind that npub to Alice's Noise key.
+        let victimsSignedBundle = try #require(FriendInvite.makeSigned(
+            nickname: "victim",
+            noisePublicKey: Data(repeating: 0xD4, count: 32),
+            signingPublicKey: signingKey,
+            nostrIdentity: victimIdentity
+        )).favoriteAcceptancePayload()
+        coordinator.handleFavoriteNotification(
+            victimsSignedBundle,
+            from: PeerID(hexData: aliceKey),
+            senderNickname: "alice"
+        )
+        #expect(context.peerFavoritedUsUpdates.count == 2)
+        #expect(context.peerFavoritedUsUpdates.last?.nostrPublicKey == nil)
+
+        // Over BLE mesh: a signed bundle matching Alice's Noise key binds
+        // cleanly, unless the npub is already owned by another peer.
+        let bobSignedForAliceKey = try #require(FriendInvite.makeSigned(
+            nickname: "alice",
+            noisePublicKey: aliceKey,
+            signingPublicKey: signingKey,
+            nostrIdentity: bobIdentity
+        )).favoriteAcceptancePayload()
+        coordinator.handleFavoriteNotification(
+            bobSignedForAliceKey,
+            from: PeerID(hexData: aliceKey),
+            senderNickname: "alice"
+        )
+        #expect(context.peerFavoritedUsUpdates.count == 3)
+        #expect(context.peerFavoritedUsUpdates.last?.nostrPublicKey == nil)
     }
 
     @Test @MainActor

@@ -176,6 +176,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // canDeliverPromptly is called synchronously off the main actor.
     private var relaysConnected = false
     private var relayConnectivityCancellable: AnyCancellable?
+    /// Invoked on the main actor after `relaysConnected` transitions, so
+    /// higher layers (e.g. MessageRouter outbox flush) always observe the
+    /// updated `canDeliverPromptly` state with no barrier race.
+    var onRelayConnectivityChanged: (@MainActor (Bool) -> Void)?
     private let queue = DispatchQueue(label: "nostr.transport.state", attributes: .concurrent)
 
     @MainActor
@@ -192,9 +196,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
         refreshReachablePeersSynchronously()
 
         relayConnectivityCancellable = self.dependencies.relayConnectivity()
+            .removeDuplicates()
             .sink { [weak self] connected in
                 guard let self else { return }
-                self.queue.async(flags: .barrier) { self.relaysConnected = connected }
+                let didChange: Bool = self.queue.sync(flags: .barrier) {
+                    let changed = self.relaysConnected != connected
+                    self.relaysConnected = connected
+                    return changed
+                }
+                if didChange {
+                    Task { @MainActor [weak self] in
+                        self?.onRelayConnectivityChanged?(connected)
+                    }
+                }
             }
     }
 
@@ -548,7 +562,7 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed READ ack", category: .session)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
 
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
@@ -559,7 +573,7 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed DELIVERED ack", category: .session)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
+                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .session)
