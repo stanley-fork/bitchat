@@ -112,10 +112,18 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
 
     // Routing & acknowledgements
     private(set) var flushedOutboxPeerIDs: [PeerID] = []
+    private(set) var failedOverOutboxAliases: [[PeerID]] = []
+    private(set) var readReceiptRetryAliases: [[PeerID]] = []
     private(set) var courierRetryPeerIDs: [PeerID] = []
     private(set) var meshDeliveryAcks: [(messageID: String, peerID: PeerID)] = []
 
     func flushRouterOutbox(for peerID: PeerID) { flushedOutboxPeerIDs.append(peerID) }
+    func failOverRouterOutboxAfterMeshDisconnect(for peerIDAliases: [PeerID]) {
+        failedOverOutboxAliases.append(peerIDAliases)
+    }
+    func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {
+        readReceiptRetryAliases.append(peerIDAliases)
+    }
     func retryCourierDeposits(via peerID: PeerID) { courierRetryPeerIDs.append(peerID) }
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID) {
         meshDeliveryAcks.append((messageID, peerID))
@@ -177,6 +185,13 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
 
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         voiceFramePayloads.append((peerID, payload, timestamp))
+    }
+
+    // Nostr route exchange payloads
+    private(set) var nostrRouteExchangePayloads: [(peerID: PeerID, payload: Data)] = []
+
+    func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
+        nostrRouteExchangePayloads.append((peerID, payload))
     }
 }
 
@@ -321,9 +336,12 @@ struct ChatTransportEventCoordinatorContextTests {
         let noiseKey = Data(repeating: 0xAB, count: 32)
         context.peersByID[peerID] = BitchatPeer(peerID: peerID, noisePublicKey: noiseKey, nickname: "alice")
 
+        let stablePeerID = PeerID(hexData: noiseKey)
+
         coordinator.didConnectToPeerSynchronously(peerID)
-        #expect(context.stablePeerIDCache[peerID] == PeerID(hexData: noiseKey))
+        #expect(context.stablePeerIDCache[peerID] == stablePeerID)
         #expect(context.flushedOutboxPeerIDs == [peerID])
+        #expect(context.readReceiptRetryAliases == [[peerID, stablePeerID]])
 
         // Their messages' read receipts are un-marked on disconnect so READ
         // acks can be re-sent after reconnect; our own messages are not.
@@ -334,6 +352,7 @@ struct ChatTransportEventCoordinatorContextTests {
         ]
         coordinator.didDisconnectFromPeerSynchronously(peerID)
         #expect(context.unmarkedReadReceiptBatches == [["theirs-1", "theirs-2"]])
+        #expect(context.failedOverOutboxAliases == [[peerID, stablePeerID]])
     }
 
     @Test @MainActor
@@ -352,10 +371,13 @@ struct ChatTransportEventCoordinatorContextTests {
 
         #expect(context.flushedOutboxPeerIDs == [peerID])
         #expect(context.courierRetryPeerIDs == [peerID])
+        // An unknown peer has no stable ID, so its short ID is the only alias.
+        #expect(context.readReceiptRetryAliases == [[peerID]])
 
         coordinator.didDisconnectFromPeerSynchronously(peerID)
 
         #expect(context.unmarkedReadReceiptBatches == [[incoming.id]])
+        #expect(context.failedOverOutboxAliases == [[peerID]])
     }
 
     @Test @MainActor
@@ -449,11 +471,15 @@ struct ChatTransportEventCoordinatorContextTests {
             Issue.record("expected .read status")
         }
 
-        // Verification payloads are forwarded untouched.
+        // Verification and Nostr route exchange payloads are forwarded untouched.
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyChallenge, payload: Data([0x01]), timestamp: Date())
         coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .verifyResponse, payload: Data([0x02]), timestamp: Date())
+        coordinator.didReceiveNoisePayloadSynchronously(from: peerID, type: .nostrRouteExchange, payload: Data([0x03]), timestamp: Date())
         #expect(context.verifyChallengePayloads.count == 1)
         #expect(context.verifyResponsePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.count == 1)
+        #expect(context.nostrRouteExchangePayloads.first?.peerID == peerID)
+        #expect(context.nostrRouteExchangePayloads.first?.payload == Data([0x03]))
 
         // Blocked peers' private messages are dropped (no handling, no ack).
         context.blockedPeers = [peerID]

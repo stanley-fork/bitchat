@@ -76,6 +76,7 @@ final class NostrRelayManager: ObservableObject {
     private var allowDefaultRelays: Bool = false
     private var hasMutualFavorites: Bool = false
     private var hasLocationPermission: Bool = false
+    private var hasNostrGroups: Bool = false
     private var connections: [String: NostrRelayConnectionProtocol] = [:]
     private var subscriptions: [String: Set<String>] = [:] // relay URL -> active subscription IDs
     // Not-yet-flushed REQs per relay, bounded by a per-relay cap (oldest by
@@ -126,6 +127,10 @@ final class NostrRelayManager: ObservableObject {
         /// True once any relay received the REQ (or answered with EOSE) —
         /// completion with zero sends would mean "done" without ever asking.
         var didSend = false
+        /// True once at least one relay has answered with EOSE.
+        var receivedEOSE = false
+        /// True once the post-first-EOSE grace timer has been scheduled for stragglers.
+        var graceScheduled = false
         var callback: () -> Void
         let epoch: Int
 
@@ -133,6 +138,20 @@ final class NostrRelayManager: ObservableObject {
         /// least one did — or when every target dropped out entirely.
         var isComplete: Bool {
             (didSend && awaitingEOSE.isEmpty) || (awaitingSend.isEmpty && awaitingEOSE.isEmpty)
+        }
+
+        mutating func consumeGraceSchedule() -> Bool {
+            guard receivedEOSE, !isComplete, !graceScheduled else { return false }
+            graceScheduled = true
+            return true
+        }
+
+        mutating func markSendFailed(relayURL: String) {
+            awaitingSend.remove(relayURL)
+            awaitingEOSE.remove(relayURL)
+            if awaitingEOSE.isEmpty && !receivedEOSE {
+                didSend = false
+            }
         }
     }
     private var eoseTrackers: [String: EOSETracker] = [:]
@@ -206,6 +225,7 @@ final class NostrRelayManager: ObservableObject {
         self.dependencies = dependencies
         hasMutualFavorites = dependencies.hasMutualFavorites()
         hasLocationPermission = dependencies.hasLocationPermission()
+        hasNostrGroups = dependencies.hasNostrGroups()
         reloadDefaultRelays()
         applyDefaultRelayPolicy(force: true)
         // Deterministic JSON shape for outbound requests
@@ -232,6 +252,15 @@ final class NostrRelayManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.applyDefaultRelayPolicy()
+            }
+            .store(in: &cancellables)
+        dependencies.hasNostrGroupsPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasGroups in
+                guard let self = self else { return }
+                if hasGroups == self.hasNostrGroups { return }
+                self.hasNostrGroups = hasGroups
+                self.applyDefaultRelayPolicy()
             }
             .store(in: &cancellables)
         // Adding or removing a relay by hand changes the target set, so
@@ -768,7 +797,7 @@ final class NostrRelayManager: ObservableObject {
     }
 
     private func applyDefaultRelayPolicy(force: Bool = false) {
-        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel()
+        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel() || hasNostrGroups
         if !force && shouldAllow == allowDefaultRelays { return }
         allowDefaultRelays = shouldAllow
         if shouldAllow {
@@ -1246,6 +1275,16 @@ final class NostrRelayManager: ObservableObject {
                     if let error = error {
                         // Keep the pending entry; the next (re)connect retries it.
                         SecureLogger.error("❌ Failed to send pending subscription to \(relayUrl): \(error)", category: .session)
+                        if let connection, self.connections[relayUrl] === connection,
+                           var tracker = self.eoseTrackers[id] {
+                            tracker.markSendFailed(relayURL: relayUrl)
+                            if tracker.isComplete {
+                                self.eoseTrackers.removeValue(forKey: id)
+                                tracker.callback()
+                            } else {
+                                self.eoseTrackers[id] = tracker
+                            }
+                        }
                     } else {
                         // A stale completion from a socket that has since been
                         // replaced must not mark the subscription active, or
@@ -1344,11 +1383,24 @@ final class NostrRelayManager: ObservableObject {
                 tracker.awaitingSend.remove(relayUrl)
                 tracker.awaitingEOSE.remove(relayUrl)
                 tracker.didSend = true
+                tracker.receivedEOSE = true
                 if tracker.isComplete {
                     eoseTrackers.removeValue(forKey: subId)
                     tracker.callback()
                 } else {
+                    let shouldScheduleGrace = tracker.consumeGraceSchedule()
+                    let epoch = tracker.epoch
                     eoseTrackers[subId] = tracker
+                    if shouldScheduleGrace {
+                        dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEGraceSeconds) { [weak self] in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                guard let current = self.eoseTrackers[subId], current.epoch == epoch else { return }
+                                self.eoseTrackers.removeValue(forKey: subId)
+                                current.callback()
+                            }
+                        }
+                    }
                 }
             }
         case .ok(let eventId, let success, let reason):

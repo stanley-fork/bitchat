@@ -782,6 +782,9 @@ final class BLEService: NSObject {
             pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            // Bundles deferred before the wipe name pre-panic peers. A later
+            // Noise authentication must not ingest them into the fresh store.
+            pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             // Proofs and revalidation epochs die with the identity; the
@@ -1411,7 +1414,12 @@ final class BLEService: NSObject {
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)
-        if !expiration.deferredOutbound {
+        // The drain encrypts under the current session and never re-queues.
+        // With the handshake still in flight past this deadline, every
+        // encryption would fail and each parked ack, receipt or payload would
+        // be dropped; leave them for the handshake-completion drain instead.
+        if !expiration.deferredOutbound,
+           noiseService.hasEstablishedSession(with: peerID) {
             sendPendingNoisePayloadsAfterHandshake(for: peerID)
         }
         completePrivateMediaPolicyResolution(expiration.completions, with: policy)
@@ -3024,6 +3032,12 @@ final class BLEService: NSObject {
         sendNoisePayload(NoisePayload(type: .groupKeyUpdate, data: statePayload).encode(), to: peerID)
     }
 
+    /// Sends a signed Nostr route binding payload over the Noise session once
+    /// mutual 1:1 DM consent exists, enabling seamless Nostr fallback.
+    func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .nostrRouteExchange, data: payload).encode(), to: peerID)
+    }
+
     /// Broadcasts a sealed group message (MessageType 0x25) like a public
     /// message: fire-and-flood with gossip-sync backfill. The outer packet is
     /// intentionally unsigned — receivers authenticate the sender's Ed25519
@@ -4413,8 +4427,10 @@ extension BLEService {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments and directed packets are excluded.
+            // Fragments, live voice frames (not gossip-synced), and directed
+            // packets are excluded.
             if packet.type != MessageType.fragment.rawValue,
+               packet.type != MessageType.voiceFrame.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {

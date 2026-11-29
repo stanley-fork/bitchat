@@ -229,10 +229,6 @@ final class PeerListModel: ObservableObject {
         chatViewModel.startPrivateChat(with: peerID)
     }
 
-    func toggleFavorite(peerID: PeerID) {
-        chatViewModel.toggleFavorite(peerID: peerID)
-    }
-
     func openGeohashDirectMessage(with pubkeyHex: String) {
         chatViewModel.startGeohashDM(withPubkeyHex: pubkeyHex)
     }
@@ -275,7 +271,8 @@ final class PeerListModel: ObservableObject {
             )
         }
 
-        // 2. Mutual Nostr favorites with pinned signing keys (e.g. added via Friend Invite)
+        // 2. Contacts with verified Nostr routes (friend invites, legacy favorites,
+        // and mutual 1:1 DM exchanges) that have pinned signing keys.
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
             guard rel.isMutual && rel.hasValidNostrPublicKey else { continue }
             let peerID = PeerID(hexData: noiseKey)
@@ -297,6 +294,32 @@ final class PeerListModel: ObservableObject {
                     peerID: peerID,
                     fingerprint: identity.fingerprint,
                     displayName: rel.peerNickname,
+                    isMeshConnected: meshConnected,
+                    isNostrReachable: true
+                )
+            }
+        }
+
+        for (noiseKey, route) in chatViewModel.nostrPeerRouteStore.routes {
+            let peerID = PeerID(hexData: noiseKey)
+            guard !chatViewModel.isPeerBlocked(peerID),
+                  let identity = chatViewModel.cryptoIdentity(for: peerID),
+                  identity.fingerprint != myFingerprint,
+                  !excludingFingerprints.contains(identity.fingerprint) else { continue }
+            let meshConnected = chatViewModel.connectedPeerID(forFingerprint: identity.fingerprint) != nil
+            if let existing = byFingerprint[identity.fingerprint] {
+                byFingerprint[identity.fingerprint] = GroupInviteCandidate(
+                    peerID: existing.peerID,
+                    fingerprint: identity.fingerprint,
+                    displayName: existing.displayName,
+                    isMeshConnected: existing.isMeshConnected || meshConnected,
+                    isNostrReachable: true
+                )
+            } else {
+                byFingerprint[identity.fingerprint] = GroupInviteCandidate(
+                    peerID: peerID,
+                    fingerprint: identity.fingerprint,
+                    displayName: route.peerNickname,
                     isMeshConnected: meshConnected,
                     isNostrReachable: true
                 )
@@ -395,13 +418,28 @@ final class PeerListModel: ObservableObject {
             }
             guard matchesConversation else { continue }
 
-            if let hit = conversation.messages.last(where: { $0.content.localizedCaseInsensitiveContains(query) }) {
+            if let hit = conversation.messages.last(where: { message in
+                guard message.sender != "system",
+                      MessageInteractionCodec.parseReaction(from: message.content) == nil else {
+                    return false
+                }
+                let preview = MessageInteractionCodec.formattedPreview(
+                    for: message.content,
+                    sender: row.isGroup ? message.sender : nil
+                )
+                return preview.localizedCaseInsensitiveContains(query)
+            }) {
                 if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
                     bestMessage = hit
                 }
             }
         }
-        return bestMessage?.content
+        return bestMessage.map {
+            MessageInteractionCodec.formattedPreview(
+                for: $0.content,
+                sender: row.isGroup ? $0.sender : nil
+            )
+        }
     }
 
     private func bind() {
@@ -492,6 +530,13 @@ final class PeerListModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        chatViewModel.nostrPeerRouteStore.$routes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh()
+            }
+            .store(in: &cancellables)
+
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -563,7 +608,8 @@ final class PeerListModel: ObservableObject {
                 isFavorite: peer.favoriteStatus?.isFavorite ?? false,
                 isConnected: peer.isConnected,
                 isReachable: peer.isReachable,
-                isNostrAvailable: peer.connectionState == .nostrAvailable,
+                isNostrAvailable: peer.connectionState == .nostrAvailable
+                    || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID)),
                 encryptionStatus: chatViewModel.getEncryptionStatus(for: peer.peerID),
                 showsVerifiedBadgeWhenOffline: verifiedBadge,
                 showsVouchedBadge: vouchedBadge
@@ -602,10 +648,19 @@ final class PeerListModel: ObservableObject {
         let pinnedKeys = InboxPinnedChats.pinnedKeys()
         let mutedKeys = InboxMutedChats.mutedKeys()
 
+        let myPeerID = chatViewModel.meshService.myPeerID
+        let isCurrentUser: (BitchatMessage) -> Bool = { message in
+            message.isOwn(myPeerID: myPeerID, myGeoChatPeerID: nil)
+        }
+
         // 1. Groups
         for group in groupRows {
-            let lastMsg = conversations.conversationsByID[.directPeer(group.peerID)]?.messages.last
-            let preview = lastMsg.map { "\($0.sender): \($0.content)" }
+            let lastMsg = conversations.conversationsByID[.directPeer(group.peerID)].flatMap {
+                MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
+            }
+            let preview = lastMsg.map {
+                MessageInteractionCodec.formattedPreview(for: $0.content, sender: $0.sender)
+            }
                 ?? String(
                     format: String(localized: "inbox.group.members", defaultValue: "%lld members · hybrid E2E", comment: "Subtitle for a group with no messages yet"),
                     locale: .current,
@@ -641,11 +696,16 @@ final class PeerListModel: ObservableObject {
 
         // Helper to resolve latest DM message across ephemeral + stable peer IDs
         func latestDirectMessage(for peerID: PeerID, fingerprint: String?) -> BitchatMessage? {
-            var latest = conversations.conversationsByID[.directPeer(peerID)]?.messages.last
+            var latest = conversations.conversationsByID[.directPeer(peerID)].flatMap {
+                MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
+            }
             if let fingerprint {
                 for (id, conv) in conversations.conversationsByID {
                     guard case .direct(let handle) = id,
-                          let msg = conv.messages.last,
+                          let msg = MessageInteractionCodec.latestPreviewMessage(
+                              in: conv.messages,
+                              isCurrentUser: isCurrentUser
+                          ),
                           chatViewModel.getFingerprint(for: handle.routingPeerID) == fingerprint else { continue }
                     if latest == nil || msg.timestamp > latest!.timestamp {
                         latest = msg
@@ -685,7 +745,7 @@ final class PeerListModel: ObservableObject {
                 peerID: targetPeerID,
                 pinKey: fingerprint,
                 displayName: meshRow?.displayName ?? rel.peerNickname,
-                subtitle: lastMsg?.content ?? fallbackSubtitle,
+                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
                 lastActivity: lastMsg?.timestamp ?? rel.lastUpdated,
                 hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
                 isPinned: pinnedKeys.contains(fingerprint),
@@ -699,12 +759,58 @@ final class PeerListModel: ObservableObject {
             rowsByKey[fingerprint] = row
         }
 
+        // 2b. Contacts learned from mutual 1:1 DM Nostr route exchanges
+        for (noiseKey, route) in chatViewModel.nostrPeerRouteStore.routes {
+            let peerID = PeerID(hexData: noiseKey)
+            guard !chatViewModel.isPeerBlocked(peerID) else { continue }
+            let fingerprint = noiseKey.sha256Fingerprint()
+            if rowsByKey[fingerprint] != nil { continue }
+            let meshRow = meshByFingerprint[fingerprint]
+            let targetPeerID = meshRow?.peerID ?? peerID
+            let lastMsg = latestDirectMessage(for: targetPeerID, fingerprint: fingerprint)
+            let reachability: InboxChatRow.Reachability = {
+                if meshRow?.isConnected == true { return .meshConnected }
+                if meshRow?.isReachable == true { return .meshReachable }
+                return .nostr
+            }()
+            let fallbackSubtitle: String = {
+                switch reachability {
+                case .meshConnected:
+                    return String(localized: "inbox.status.nearby_ble", defaultValue: "Nearby over Bluetooth", comment: "Subtitle for a friend reachable over Bluetooth")
+                case .meshReachable:
+                    return String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Subtitle for a friend reachable via multi-hop mesh")
+                case .nostr:
+                    return String(localized: "inbox.status.nostr_ready", defaultValue: "Encrypted over Nostr · tap to chat", comment: "Subtitle for a friend ready over Nostr")
+                case .offline, .group:
+                    return String(localized: "inbox.status.offline", defaultValue: "Offline · messages queue automatically", comment: "Subtitle for an offline friend")
+                }
+            }()
+            rowsByKey[fingerprint] = InboxChatRow(
+                peerID: targetPeerID,
+                pinKey: fingerprint,
+                displayName: meshRow?.displayName ?? route.peerNickname,
+                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
+                lastActivity: lastMsg?.timestamp ?? route.updatedAt,
+                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
+                isPinned: pinnedKeys.contains(fingerprint),
+                isMuted: mutedKeys.contains(fingerprint),
+                isGroup: false,
+                memberCount: 0,
+                isFavorite: false,
+                reachability: reachability,
+                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+            )
+        }
+
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
             guard !peerID.isGroup,
-                  let lastMsg = conversation.messages.last,
+                  let lastMsg = MessageInteractionCodec.latestPreviewMessage(
+                      in: conversation.messages,
+                      isCurrentUser: isCurrentUser
+                  ),
                   !chatViewModel.isPeerBlocked(peerID) else { continue }
             let fingerprint = chatViewModel.getFingerprint(for: peerID)
             let key = fingerprint ?? peerID.id
@@ -717,14 +823,14 @@ final class PeerListModel: ObservableObject {
             let reachability: InboxChatRow.Reachability = {
                 if meshRow?.isConnected == true { return .meshConnected }
                 if meshRow?.isReachable == true { return .meshReachable }
-                if peerID.isGeoDM { return .nostr }
+                if peerID.isGeoDM || chatViewModel.hasDirectNostrRoute(for: peerID) { return .nostr }
                 return .offline
             }()
             rowsByKey[key] = InboxChatRow(
                 peerID: meshRow?.peerID ?? peerID,
                 pinKey: key,
                 displayName: meshRow?.displayName ?? displayName(for: peerID),
-                subtitle: lastMsg.content,
+                subtitle: MessageInteractionCodec.formattedPreview(for: lastMsg.content),
                 lastActivity: lastMsg.timestamp,
                 hasUnread: chatViewModel.hasUnreadMessages(for: peerID),
                 isPinned: pinnedKeys.contains(key),

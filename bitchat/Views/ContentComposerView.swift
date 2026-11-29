@@ -29,11 +29,15 @@ struct ContentComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if autocompleteModel.showAutocomplete && !autocompleteModel.autocompleteSuggestions.isEmpty {
+            if autocompleteModel.isShowingAutocomplete(for: draftModel.id) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(autocompleteModel.autocompleteSuggestions.prefix(4).enumerated()), id: \.element) { index, suggestion in
                         Button(action: {
-                            _ = autocompleteModel.completeNickname(suggestion, in: &draftModel.messageText)
+                            _ = autocompleteModel.completeNickname(
+                                suggestion,
+                                in: &draftModel.messageText,
+                                ownerID: draftModel.id
+                            )
                         }) {
                             HStack {
                                 Text(suggestion)
@@ -87,31 +91,39 @@ struct ContentComposerView: View {
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
                 .focused(isTextFieldFocused)
-                .autocorrectionDisabled(true)
+                .autocorrectionDisabled(
+                    Self.shouldDisableAutocorrection(
+                        for: draftModel.messageText,
+                        isAutocompleting: autocompleteModel.isShowingAutocomplete(for: draftModel.id)
+                    )
+                )
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isActive: { autocompleteModel.showAutocomplete
-                        && !autocompleteModel.autocompleteSuggestions.isEmpty },
+                    isActive: { autocompleteModel.isShowingAutocomplete(for: draftModel.id) },
                     onMove: { delta in
-                        autocompleteModel.moveAutocompleteSelection(by: delta)
+                        autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(in: &draftModel.messageText)
+                        autocompleteModel.completeSelectedSuggestion(
+                            in: &draftModel.messageText,
+                            ownerID: draftModel.id
+                        )
                     },
                     onDismiss: {
-                        autocompleteModel.dismissAutocomplete()
+                        autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                     }
                 ))
                 // Return while the mention panel is open completes the
                 // highlight instead of sending — matches command suggestions
                 // (#1504) and keeps Tab/Return/Escape on one convention.
                 .onSubmit {
-                    if autocompleteModel.showAutocomplete,
-                       !autocompleteModel.autocompleteSuggestions.isEmpty,
-                       autocompleteModel.completeSelectedSuggestion(in: &draftModel.messageText) {
+                    if autocompleteModel.completeSelectedSuggestion(
+                        in: &draftModel.messageText,
+                        ownerID: draftModel.id
+                    ) {
                         return
                     }
                     onSendMessage()
@@ -149,7 +161,14 @@ struct ContentComposerView: View {
         .themedChromePanel(edge: .bottom)
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
+            autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
         }
+    }
+}
+
+extension ContentComposerView {
+    static func shouldDisableAutocorrection(for text: String, isAutocompleting: Bool) -> Bool {
+        isAutocompleting || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
     }
 }
 
@@ -400,17 +419,19 @@ private extension ContentComposerView {
                     // Live streaming means audio is heard as you speak — the HUD
                     // must make that unmistakable, not just show a timer.
                     if voiceRecordingVM.isLiveStreaming {
-                        Text(
-                            "live \(voiceRecordingVM.formattedDuration(for: context.date))",
-                            comment: "Recording HUD label while a voice message streams live to the recipient"
-                        )
+                        Text(String(
+                            format: String(localized: "live %@", defaultValue: "live %@", comment: "Recording HUD label while a voice message streams live to the recipient"),
+                            locale: .current,
+                            voiceRecordingVM.formattedDuration(for: context.date)
+                        ))
                         .bitchatFont(size: 13, weight: .bold)
                         .foregroundColor(.red)
                     } else {
-                        Text(
-                            "recording \(voiceRecordingVM.formattedDuration(for: context.date))",
-                            comment: "Voice note recording duration indicator"
-                        )
+                        Text(String(
+                            format: String(localized: "recording %@", defaultValue: "recording %@", comment: "Voice note recording duration indicator"),
+                            locale: .current,
+                            voiceRecordingVM.formattedDuration(for: context.date)
+                        ))
                         .bitchatFont(size: 13)
                         .foregroundColor(.red)
                     }

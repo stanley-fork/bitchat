@@ -23,29 +23,12 @@ final class AppRuntime: ObservableObject {
     let verificationModel: VerificationModel
     let conversationUIModel: ConversationUIModel
     let composerAutocompleteModel: ComposerAutocompleteModel
-    let composerDraftModel = ComposerDraftModel()
     let locationChannelsModel: LocationChannelsModel
     let peerListModel: PeerListModel
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
-
-    var environmentModels: AppEnvironmentModels {
-        AppEnvironmentModels(
-            publicChatModel: publicChatModel,
-            privateInboxModel: privateInboxModel,
-            privateConversationModel: privateConversationModel,
-            verificationModel: verificationModel,
-            conversationUIModel: conversationUIModel,
-            composerAutocompleteModel: composerAutocompleteModel,
-            composerDraftModel: composerDraftModel,
-            locationChannelsModel: locationChannelsModel,
-            peerListModel: peerListModel,
-            appChromeModel: appChromeModel,
-            boardAlertsModel: boardAlertsModel,
-            sharedContentImportModel: sharedContentImportModel
-        )
-    }
+    let environmentModels: AppEnvironmentModels
 
     private let idBridge: NostrIdentityBridge
     private var cancellables = Set<AnyCancellable>()
@@ -146,6 +129,19 @@ final class AppRuntime: ObservableObject {
                     }
                 }
             )
+        )
+        self.environmentModels = AppEnvironmentModels(
+            publicChatModel: publicChatModel,
+            privateInboxModel: privateInboxModel,
+            privateConversationModel: privateConversationModel,
+            verificationModel: verificationModel,
+            conversationUIModel: conversationUIModel,
+            composerAutocompleteModel: composerAutocompleteModel,
+            locationChannelsModel: locationChannelsModel,
+            peerListModel: peerListModel,
+            appChromeModel: appChromeModel,
+            boardAlertsModel: boardAlertsModel,
+            sharedContentImportModel: sharedContentImportModel
         )
         if chatViewModel.networkActivationAllowed {
             GeoRelayDirectory.shared.prefetchIfNeeded()
@@ -268,22 +264,23 @@ final class AppRuntime: ObservableObject {
                 if !TorManager.shared.isReady {
                     TorManager.shared.ensureRunningOnForeground()
                 }
-                Task.detached { [weak self] in
+                Task { @MainActor [weak self] in
                     let ready = await TorManager.shared.awaitReady(timeout: 60)
-                    guard ready else { return }
-                    await MainActor.run {
-                        guard let self,
-                              self.chatViewModel.networkActivationAllowed,
-                              NetworkActivationService.shared.activationAllowed,
-                              NetworkActivationService.shared.userTorEnabled else { return }
-                        TorURLSession.shared.rebuild()
-                        NostrRelayManager.shared.resetAllConnections()
-                    }
+                    guard ready,
+                          let self,
+                          self.chatViewModel.networkActivationAllowed,
+                          NetworkActivationService.shared.activationAllowed,
+                          NetworkActivationService.shared.userTorEnabled else { return }
+                    TorURLSession.shared.rebuild()
+                    NostrRelayManager.shared.resetAllConnections()
                 }
             }
 
             chatViewModel.pruneAllExpiredPrivateMessages()
             chatViewModel.handleDidBecomeActive()
+            chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+            chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
+            chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
             checkForSharedContent()
 
         case .inactive:
@@ -351,8 +348,10 @@ private extension AppRuntime {
             .sink { [weak self] allowed in
                 guard allowed, let self, self.chatViewModel.networkActivationAllowed else { return }
                 GeoRelayDirectory.shared.prefetchIfNeeded()
-                // Recover any active location channel whose subscribe() was
-                // dropped while offline or during the teleport activation race.
+                // Recover any active location channel or DM inbox subscription
+                // whose subscribe() was dropped while offline or before default
+                // relays were permitted.
+                self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
             }
             .store(in: &cancellables)
@@ -452,6 +451,8 @@ private extension AppRuntime {
         if !chatViewModel.nostrHandlersSetup {
             chatViewModel.setupNostrMessageHandling()
             chatViewModel.nostrHandlersSetup = true
+        } else {
+            chatViewModel.ensureNostrMessageHandlingSubscribed()
         }
 
         if isInitialConnection {

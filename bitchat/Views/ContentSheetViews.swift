@@ -85,7 +85,7 @@ struct ContentPeopleSheetView: View {
                       !hasModalPresentation else {
                     return
                 }
-                appChromeModel.showBluetoothAlert = false
+                appChromeModel.dismissBluetoothAlert()
             }
         )
     }
@@ -156,7 +156,7 @@ struct ContentPeopleSheetView: View {
                 }
             )) {
                 if let peerID = appChromeModel.showingFingerprintFor,
-                   let models = appEnvironmentModels {
+                   let models = appEnvironmentModels.require("ContentPeopleSheetView.contactDetail") {
                     ContactDetailSheet(
                         peerID: peerID,
                         conversationPeerID: privateConversationModel.selectedPeerID ?? peerID,
@@ -181,6 +181,7 @@ struct ContentPeopleSheetView: View {
                 }
             }
         }
+        .environment(\.composerDraftModel, draftModel)
         .foregroundColor(palette.primary)
         .confirmationDialog(
             String(
@@ -328,17 +329,15 @@ private struct ContentPeopleListView: View {
                                 peerListModel.startConversation(with: peerID)
                                 showSidebar = true
                             },
-                            onToggleFavorite: { peerID in
-                                peerListModel.toggleFavorite(peerID: peerID)
-                            },
                             onShowFingerprint: { peerID in
                                 appChromeModel.showFingerprint(for: peerID)
                             },
                             onToggleBlock: { peer in
+                                let uiModel = appEnvironmentModels.require("ContentPeopleListView.onToggleBlock")?.conversationUIModel
                                 if peer.isBlocked {
-                                    appEnvironmentModels?.conversationUIModel.unblock(peerID: peer.peerID, displayName: peer.displayName)
+                                    uiModel?.unblock(peerID: peer.peerID, displayName: peer.displayName)
                                 } else {
-                                    appEnvironmentModels?.conversationUIModel.block(peerID: peer.peerID, displayName: peer.displayName)
+                                    uiModel?.block(peerID: peer.peerID, displayName: peer.displayName)
                                 }
                             }
                         )
@@ -379,7 +378,7 @@ private struct ContentPeopleListView: View {
         }
         .themedSheetBackground()
         .sheet(isPresented: $showVerifySheet) {
-            if let verificationModel = appEnvironmentModels?.verificationModel {
+            if let verificationModel = appEnvironmentModels.require("ContentPeopleListView.verifySheet")?.verificationModel {
                 VerificationSheetView(isPresented: $showVerifySheet)
                     .environmentObject(verificationModel)
             }
@@ -530,19 +529,6 @@ private struct ContentPrivateChatSheetView: View {
                     .accessibilityLabel(
                         String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
                     )
-
-                    if headerState.supportsFavoriteToggle {
-                        TopBarIconButton(
-                            systemImage: headerState.isFavorite ? "star.fill" : "star",
-                            accessibilityLabel: headerState.isFavorite
-                                ? String(localized: "content.accessibility.remove_favorite", comment: "Accessibility label to remove a favorite")
-                                : String(localized: "content.accessibility.add_favorite", comment: "Accessibility label to add a favorite"),
-                            color: headerState.isFavorite ? Color.yellow : palette.secondary,
-                            action: {
-                                privateConversationModel.toggleFavoriteForSelectedConversation()
-                            }
-                        )
-                    }
                 }
             }
 
@@ -629,7 +615,7 @@ private struct ContentPrivateChatSheetView: View {
             }
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {
-            if let models = appEnvironmentModels {
+            if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
                 WalkieTalkieSheetView(
                     voiceRecordingVM: voiceRecordingVM,
                     allowsChannelSwitching: false
@@ -695,6 +681,7 @@ private struct ContentPrivateChatSheetView: View {
         if header.isGroupConversation {
             let mesh = header.groupMeshReachableCount
             let nostr = header.groupNostrReachableCount
+            let nostrQueued = header.groupNostrQueuedCount
             if mesh > 0 && nostr > 0 {
                 return (
                     "lock.fill",
@@ -725,6 +712,12 @@ private struct ContentPrivateChatSheetView: View {
                         locale: .current,
                         nostr
                     )
+                )
+            } else if nostrQueued > 0 {
+                return (
+                    "clock.arrow.circlepath",
+                    .purple.opacity(0.85),
+                    String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects")
                 )
             } else if header.groupOtherMemberCount > 0 {
                 return (
@@ -766,6 +759,13 @@ private struct ContentPrivateChatSheetView: View {
                 ? String(localized: "content.private.transport.nostr_geo", defaultValue: "Encrypted · Nostr location DM", comment: "DM transport caption for a geohash Nostr DM")
                 : String(localized: "content.private.transport.nostr_relay", defaultValue: "Encrypted · Nostr relay", comment: "DM transport caption for a Nostr-routed DM")
             return ("globe", .purple, text)
+
+        case .nostrQueued:
+            return (
+                "clock.arrow.circlepath",
+                .purple.opacity(0.85),
+                String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects")
+            )
 
         case .offline:
             return (
@@ -816,6 +816,11 @@ private struct ContentPrivateHeaderInfoButton: View {
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(.purple)
                             .accessibilityLabel(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+                    case .nostrQueued:
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.purple.opacity(0.85))
+                            .accessibilityLabel(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
                     case .offline:
                         Image(systemName: "antenna.radiowaves.left.and.right.slash")
                             .font(.system(size: 14, weight: .medium))
@@ -845,6 +850,18 @@ private struct ContentPrivateHeaderInfoButton: View {
                                 format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
                                 locale: .current,
                                 encryptionStatus.accessibilityDescription
+                            )
+                        )
+                } else if headerState.isGroupConversation {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .offset(y: -0.5)
+                        .foregroundColor(palette.secondary)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                                locale: .current,
+                                EncryptionStatus.noiseSecured.accessibilityDescription
                             )
                         )
                 }

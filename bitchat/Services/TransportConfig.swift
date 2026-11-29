@@ -277,6 +277,9 @@ enum TransportConfig {
     // Fallback deadline for treating a subscription's initial fetch as complete
     // when a relay never sends EOSE (generous to cover Tor circuit setup).
     static let nostrSubscriptionEOSEFallbackSeconds: TimeInterval = 10.0
+    // Grace window after at least one relay delivers EOSE so a single slow or
+    // silent straggler relay does not pin the loading indicator for the full 10s.
+    static let nostrSubscriptionEOSEGraceSeconds: TimeInterval = 2.0
     // A bridge drop is durable only after NIP-01 `OK`. Relays that omit OK must
     // not pin the router's in-flight state indefinitely.
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
@@ -301,6 +304,8 @@ enum TransportConfig {
     // Prevents rapid enumeration attacks by rate-limiting announce responses
     static let bleSubscriptionRateLimitMinSeconds: TimeInterval = 2.0       // Minimum interval between announces per central
     static let bleSubscriptionRateLimitBackoffFactor: Double = 2.0          // Exponential backoff multiplier
+    // Keep the maximum backoff below the tracking window: otherwise pruning
+    // resets the budget before the capped backoff can elapse.
     static let bleSubscriptionRateLimitMaxBackoffSeconds: TimeInterval = 30.0  // Maximum backoff period
     static let bleSubscriptionRateLimitWindowSeconds: TimeInterval = 60.0   // Window for tracking subscription attempts
     static let bleSubscriptionRateLimitMaxAttempts: Int = 5                 // Max attempts before extended cooldown
