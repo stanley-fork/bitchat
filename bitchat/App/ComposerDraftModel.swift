@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 
 /// Non-observing per-window owner for `ComposerDraftModel`.
 ///
@@ -19,15 +20,16 @@ final class ComposerDraftHost: ObservableObject {
 /// parent shells and timelines access it per window through `ComposerDraftHost`
 /// and `@Environment(\.composerDraftModel)` so typing never triggers
 /// full-tree or message-list diffs and macOS windows keep independent drafts.
+@Observable
 @MainActor
-final class ComposerDraftModel: ObservableObject {
-    @Published var messageText = ""
-    @Published var replyTarget: MessageReplyTarget?
+final class ComposerDraftModel {
+    var messageText = ""
+    var replyTarget: MessageReplyTarget?
 
     let id: UUID
-    private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
-    private var autocompleteDebounceTask: Task<Void, Never>?
-    private let autocompleteDebounceDuration: Duration
+    @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
+    @ObservationIgnored private var autocompleteDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private let autocompleteDebounceDuration: Duration
 
     init(
         id: UUID = UUID(),
@@ -157,15 +159,16 @@ final class ComposerDraftModel: ObservableObject {
 /// Split out of `ConversationUIModel` so typing and cycling mention suggestions
 /// only re-evaluates `ContentComposerView` instead of every `TextMessageView`
 /// and `MediaMessageView` row in the timeline.
+@Observable
 @MainActor
-final class ComposerAutocompleteModel: ObservableObject {
-    @Published private(set) var showAutocomplete = false
-    @Published private(set) var autocompleteSuggestions: [String] = []
-    @Published private(set) var selectedAutocompleteIndex = 0
-    @Published private(set) var activeOwnerID: UUID?
+final class ComposerAutocompleteModel {
+    private(set) var showAutocomplete = false
+    private(set) var autocompleteSuggestions: [String] = []
+    private(set) var selectedAutocompleteIndex = 0
+    private(set) var activeOwnerID: UUID?
 
-    private let chatViewModel: ChatViewModel
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     init(chatViewModel: ChatViewModel) {
         self.chatViewModel = chatViewModel
@@ -267,18 +270,22 @@ final class ComposerAutocompleteModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        mirror(chatViewModel.$autocompleteSuggestions, to: &$autocompleteSuggestions)
-        mirror(chatViewModel.$selectedAutocompleteIndex, to: &$selectedAutocompleteIndex)
+        mirror(chatViewModel.$autocompleteSuggestions, to: \.autocompleteSuggestions)
+        mirror(chatViewModel.$selectedAutocompleteIndex, to: \.selectedAutocompleteIndex)
     }
 
     private func mirror<Value: Equatable>(
         _ publisher: Published<Value>.Publisher,
-        to target: inout Published<Value>.Publisher
+        to keyPath: ReferenceWritableKeyPath<ComposerAutocompleteModel, Value>
     ) {
         publisher
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .assign(to: &target)
+            .sink { [weak self] value in
+                guard let self, self[keyPath: keyPath] != value else { return }
+                self[keyPath: keyPath] = value
+            }
+            .store(in: &cancellables)
     }
 }

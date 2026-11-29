@@ -28,7 +28,7 @@ struct NoticesView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
     @State private var draft: String = ""
     @State private var urgent = false
@@ -286,17 +286,11 @@ struct NoticesView: View {
             )
         }
 
-        static let relativeFormatter: RelativeDateTimeFormatter = {
-            let f = RelativeDateTimeFormatter()
-            f.unitsStyle = .abbreviated
-            return f
-        }()
-
         static func fades(_ expiresAt: Date) -> String {
             String(
                 format: String(localized: "notices.fades", defaultValue: "fades %@", comment: "Shown on notices with an expiry; placeholder is a localized relative time like 'in 23h'"),
                 locale: .current,
-                relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
+                PlaceFeedTimestamp.relativeFormatter.localizedString(for: expiresAt, relativeTo: Date())
             )
         }
 
@@ -331,7 +325,7 @@ struct NoticesView: View {
             }
             reconcileGeoSession()
         }
-        .onChange(of: tab) { newTab in
+        .onChange(of: tab) { _, newTab in
             if newTab == .geo {
                 if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
                     NearbyNotesCounter.shared.reveal()
@@ -345,16 +339,16 @@ struct NoticesView: View {
         }
         // Catches both grant and revocation. Revocation must balance the live
         // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) { _ in
+        .onChange(of: locationChannelsModel.permissionState) {
             reconcileGeoSession()
         }
-        .onChange(of: geoGeohash) { _ in
+        .onChange(of: geoGeohash) {
             reconcileGeoSession()
         }
-        .onChange(of: geoTabNeedsDeviceLocation) { _ in
+        .onChange(of: geoTabNeedsDeviceLocation) {
             reconcileGeoSession()
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: scenePhase) {
             reconcileGeoSession()
         }
         .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
@@ -850,7 +844,7 @@ private struct NoticesList: View {
                     .bitchatFont(size: 13, weight: .semibold)
                     .foregroundColor(palette.primary)
                     .lineLimit(1)
-                Text(Self.timestampText(for: item.createdAt))
+                Text(PlaceFeedTimestamp.text(for: item.createdAt))
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                 if let expiresAt = item.expiresAt, expiresAt > Date() {
@@ -913,30 +907,4 @@ private struct NoticesList: View {
         .clipShape(Capsule())
         .accessibilityLabel(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
     }
-
-    // MARK: - Timestamp Formatting
-
-    private static func timestampText(for date: Date) -> String {
-        let now = Date()
-        if let days = Calendar.current.dateComponents([.day], from: date, to: now).day, days < 7 {
-            // The whole "3 hr ago" phrase must come from the formatter —
-            // gluing an English "ago" onto a localized duration ships the
-            // wrong word order to most locales ("hace 3 h", "vor 3 Std").
-            return NoticesView.Strings.relativeFormatter.localizedString(for: date, relativeTo: now)
-        }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return (sameYear ? absDateFormatter : absDateYearFormatter).string(from: date)
-    }
-
-    private static let absDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let absDateYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, y")
-        return f
-    }()
 }

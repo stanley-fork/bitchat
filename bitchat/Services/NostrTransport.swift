@@ -117,8 +117,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     final class AckPacer: @unchecked Sendable {
         typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
+        private static let maxPendingAcks = 256
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var pending: [() -> Void] = []
+        private var pendingHead: Int = 0
         private var isSending = false
         private var generation: UInt64 = 0
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
@@ -132,6 +134,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
         func enqueue(_ send: @escaping () -> Void) {
             queue.async {
+                if self.pending.count - self.pendingHead >= Self.maxPendingAcks {
+                    self.pendingHead += 1
+                    self.compactIfNeeded()
+                }
                 self.pending.append(send)
                 self.processNext()
             }
@@ -150,16 +156,29 @@ final class NostrTransport: Transport, @unchecked Sendable {
             queue.sync {
                 self.generation &+= 1
                 self.pending.removeAll(keepingCapacity: false)
+                self.pendingHead = 0
                 self.isSending = false
+            }
+        }
+
+        private func compactIfNeeded() {
+            if pendingHead == pending.count {
+                pending.removeAll(keepingCapacity: true)
+                pendingHead = 0
+            } else if pendingHead >= 32 && pendingHead * 2 >= pending.count {
+                pending.removeFirst(pendingHead)
+                pendingHead = 0
             }
         }
 
         /// Must be called on `queue`.
         private func processNext() {
-            guard !isSending, !pending.isEmpty else { return }
+            guard !isSending, pendingHead < pending.count else { return }
             isSending = true
             let currentGeneration = generation
-            let send = pending.removeFirst()
+            let send = pending[pendingHead]
+            pendingHead += 1
+            compactIfNeeded()
             send()
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
@@ -362,7 +381,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 onPrivateMessageSendResult?(messageID, peerID, false)
                 return
@@ -411,7 +431,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let cachedNpub = queue.sync {
             favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
@@ -431,7 +452,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// the acceptor over BLE can verify and store their identity.
     func sendFriendInviteAcceptance(to peerID: PeerID, payload: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
@@ -467,7 +489,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     func sendGroupMessage(_ payload: Data, to peerID: PeerID) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub) else { return }
@@ -481,9 +504,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// other as 1:1 favorites.
     func sendGroupMessage(_ payload: Data, toPubkeyHex recipientHex: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
-            let normalized = recipientHex.lowercased()
+            let normalized = recipientHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard normalized.count == 64, Data(hexString: normalized)?.count == 32 else { return }
             sendGroupMessage(payload, toPubkeyHex: normalized, recipientPeerID: PeerID(nostr_: normalized), generation: generation)
         }
@@ -500,7 +524,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else {
                 completion(false)
                 return
@@ -558,7 +583,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     private func sendGroupState(type: NoisePayloadType, payload: Data, to peerID: PeerID) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub) else { return }
@@ -568,7 +594,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     private func sendGroupState(type: NoisePayloadType, payload: Data, toPubkeyHex recipientHex: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             let normalized = recipientHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard normalized.count == 64, Data(hexString: normalized)?.count == 32 else { return }
@@ -625,7 +652,8 @@ extension NostrTransport {
     // MARK: Geohash DMs (per-geohash identity)
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard !recipientHex.isEmpty else { return }
             SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .session)
@@ -647,8 +675,9 @@ extension NostrTransport {
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
-        Task { @MainActor in
-            guard dependencies.ackPacer.currentGeneration() == generation,
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.dependencies.ackPacer.currentGeneration() == generation,
                   !recipientHex.isEmpty else {
                 completion(false)
                 return
@@ -659,7 +688,7 @@ extension NostrTransport {
                 completion(false)
                 return
             }
-            sendWrappedMessageConfirmed(
+            self.sendWrappedMessageConfirmed(
                 content: embedded,
                 recipientHex: recipientHex,
                 senderIdentity: identity,
@@ -693,7 +722,8 @@ extension NostrTransport {
         recipientHex: String,
         senderIdentity: NostrIdentity,
         registerPending: Bool = false,
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        confirmedCompletion: (@MainActor (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
         let dependencies = self.dependencies
@@ -703,15 +733,25 @@ extension NostrTransport {
                 recipientPubkey: recipientHex,
                 senderIdentity: senderIdentity
             ) else {
-                SecureLogger.error("NostrTransport: failed to build Nostr event", category: .session)
+                SecureLogger.error("NostrTransport: failed to build \(confirmedCompletion != nil ? "confirmed " : "")Nostr event", category: .session)
+                if let confirmedCompletion {
+                    await MainActor.run { confirmedCompletion(false) }
+                }
                 return
             }
             await MainActor.run {
-                guard dependencies.ackPacer.currentGeneration() == generation else { return }
+                guard dependencies.ackPacer.currentGeneration() == generation else {
+                    confirmedCompletion?(false)
+                    return
+                }
                 if registerPending {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
-                dependencies.sendEvent(event)
+                if let confirmedCompletion {
+                    dependencies.sendEventImmediately(event, confirmedCompletion)
+                } else {
+                    dependencies.sendEvent(event)
+                }
             }
         }
     }
@@ -725,28 +765,14 @@ extension NostrTransport {
         expectedGeneration: UInt64,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
-        let dependencies = self.dependencies
-        Task.detached(priority: .userInitiated) {
-            guard let event = try? NostrProtocol.createPrivateMessage(
-                content: content,
-                recipientPubkey: recipientHex,
-                senderIdentity: senderIdentity
-            ) else {
-                SecureLogger.error("NostrTransport: failed to build confirmed Nostr event", category: .session)
-                await MainActor.run { completion(false) }
-                return
-            }
-            await MainActor.run {
-                guard dependencies.ackPacer.currentGeneration() == expectedGeneration else {
-                    completion(false)
-                    return
-                }
-                if registerPending {
-                    dependencies.registerPendingGiftWrap(event.id)
-                }
-                dependencies.sendEventImmediately(event, completion)
-            }
-        }
+        sendWrappedMessage(
+            content: content,
+            recipientHex: recipientHex,
+            senderIdentity: senderIdentity,
+            registerPending: registerPending,
+            expectedGeneration: expectedGeneration,
+            confirmedCompletion: completion
+        )
     }
 
 

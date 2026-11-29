@@ -12,8 +12,8 @@
 import SwiftUI
 
 struct PublicProfileSheet: View {
-    @ObservedObject private var profileStore = NostrProfileStore.shared
-    @ObservedObject private var followsStore = NostrFollowsStore.shared
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -77,7 +77,7 @@ struct PublicProfileSheet: View {
                     }
                 }
                 .toggleStyle(.switch)
-                .onChange(of: isEnabled) { enabled in
+                .onChange(of: isEnabled) { _, enabled in
                     if !enabled {
                         profileStore.disablePublicHandle()
                         savedBanner = false

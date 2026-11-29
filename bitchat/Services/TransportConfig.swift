@@ -216,9 +216,13 @@ enum TransportConfig {
     // Live (channel sheet open) distance threshold for meaningful updates
     static let locationDistanceFilterLiveMeters: Double = 10.0
 
-    // Notifications (geohash)
+    // Notifications
     static let uiGeoNotifyCooldownSeconds: TimeInterval = 60.0
     static let uiGeoNotifySnippetMaxLen: Int = 80
+    /// Inbound DM/group messages older than this threshold (e.g. Nostr reconnect
+    /// replay or store-and-forward courier arrivals) coalesce into one updatable
+    /// notification per conversation instead of stacking separate alerts.
+    static let notificationCatchUpThresholdSeconds: TimeInterval = 30.0
 
     // Nostr geohash
     static let nostrGeohashInitialLookbackSeconds: TimeInterval = 3600
@@ -366,6 +370,9 @@ enum TransportConfig {
     // usually returns, so only pause long enough for CoreBluetooth to settle.
     static let bleTimeoutDiscoveryIgnoreSeconds: TimeInterval = 15.0
     static let bleDisconnectDiscoveryIgnoreSeconds: TimeInterval = 3.0
+    // Suppress rediscovery of a peripheral UUID we just retired as a redundant
+    // link to an already-connected peer, preventing immediate scan→reconnect thrash.
+    static let bleRedundantLinkCooldownSeconds: TimeInterval = 30.0
 
     // Content hashing / formatting
     static let contentKeyPrefixLength: Int = 256

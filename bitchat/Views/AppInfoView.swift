@@ -9,7 +9,7 @@ struct AppInfoView: View {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @ObservedObject private var bridgeService = BridgeService.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
@@ -35,7 +35,7 @@ struct AppInfoView: View {
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
-    @ObservedObject private var pttPreferences = PTTPreferences.shared
+    private let pttPreferences = PTTPreferences.shared
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var customRelays = NostrRelaySettings.customRelays()
@@ -326,17 +326,10 @@ struct AppInfoView: View {
 
         return Group {
             if theme.usesGlassChrome {
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    scrollBody
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
-                        .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    VStack(spacing: 0) {
-                        topBar
-                        scrollBody
-                    }
-                }
+                scrollBody
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollContent)
+                    .contentMargins(.top, ChromeMetrics.barHeight + 10, for: .scrollIndicators)
+                    .overlay(alignment: .top) { topBar }
             } else {
                 VStack(spacing: 0) {
                     topBar
@@ -1179,17 +1172,17 @@ struct FeatureRow: View {
 
 #Preview("Default") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
 }
 
 #Preview("Dynamic Type XXL") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
 }
 
 #Preview("Dynamic Type XS") {
     AppInfoView()
-        .environmentObject(LocationChannelsModel())
+        .environment(LocationChannelsModel())
         .environment(\.sizeCategory, .extraSmall)
 }
