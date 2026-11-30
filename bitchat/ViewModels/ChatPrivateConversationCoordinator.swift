@@ -424,7 +424,8 @@ final class ChatPrivateConversationCoordinator {
         senderPubkey: String,
         convKey: PeerID,
         messageTimestamp: Date,
-        isSelfCopy: Bool
+        isSelfCopy: Bool,
+        giftWrapID: String? = nil
     ) {
         if !isSelfCopy {
             if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
@@ -477,6 +478,8 @@ final class ChatPrivateConversationCoordinator {
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
+        let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
+        PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageID)
@@ -485,7 +488,7 @@ final class ChatPrivateConversationCoordinator {
             context.markPrivateChatUnread(conversationPeerID)
         }
         if !isViewing && shouldMarkUnread {
-            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventID(messageID)
+            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventIDs(pushCandidateIDs)
             if !alreadyNotifiedByExtension {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
@@ -504,7 +507,8 @@ final class ChatPrivateConversationCoordinator {
         convKey: PeerID,
         id: NostrIdentity,
         messageTimestamp: Date,
-        isGeohashDM: Bool = false
+        isGeohashDM: Bool = false,
+        giftWrapID: String? = nil
     ) {
         guard let pm = PrivateMessagePacket.decode(from: payload.data) else { return }
         let messageId = pm.messageID
@@ -572,6 +576,8 @@ final class ChatPrivateConversationCoordinator {
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
+        let pushCandidateIDs = [pm.messageID, giftWrapID].compactMap { $0 }
+        PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageId)
@@ -590,7 +596,7 @@ final class ChatPrivateConversationCoordinator {
                 matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
                 in: context.privateMessages(for: conversationPeerID)
             )
-            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventID(pm.messageID) {
+            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventIDs(pushCandidateIDs) {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,
@@ -678,9 +684,9 @@ final class ChatPrivateConversationCoordinator {
 
     func handlePrivateMessage(_ message: BitchatMessage) {
         SecureLogger.debug("📥 handlePrivateMessage called for message from \(message.sender)", category: .session)
-        let senderPeerID = message.senderPeerID ?? context.getPeerIDForNickname(message.sender)
-
-        guard var peerID = senderPeerID else {
+        // Every inbound path stamps the sender ID. A nickname is self-chosen
+        // and not unique, so it never stands in for a missing ID.
+        guard var peerID = message.senderPeerID else {
             SecureLogger.warning("⚠️ Could not get peer ID for sender \(message.sender)", category: .session)
             return
         }
@@ -717,6 +723,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         addMessageToPrivateChatsIfNeeded(message, targetPeerID: peerID)
+        PushNotificationExtensionBridge.recordSeenEventIDs([message.id])
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         mirrorToEphemeralIfNeeded(message, targetPeerID: peerID, key: noiseKey)
 
@@ -1185,7 +1192,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func isMessageBlocked(_ message: BitchatMessage) -> Bool {
-        if let peerID = message.senderPeerID ?? context.getPeerIDForNickname(message.sender) {
+        if let peerID = message.senderPeerID {
             if context.isPeerBlocked(peerID) { return true }
             if peerID.isGeoChat || peerID.isGeoDM,
                let full = context.nostrKeyMapping[peerID]?.lowercased(),
