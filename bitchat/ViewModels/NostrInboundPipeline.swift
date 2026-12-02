@@ -12,6 +12,8 @@ protocol NostrInboundPipelineContext: AnyObject, Sendable {
 
     // MARK: Event dedup
     func hasProcessedNostrEvent(_ eventID: String) -> Bool
+    var isNostrEventPreloadSettled: Bool { get }
+    func waitForNostrEventPreload() async
     func recordProcessedNostrEvent(_ eventID: String)
     func recordProcessedEphemeralNostrEvent(_ eventID: String)
 
@@ -117,6 +119,8 @@ extension NostrInboundPipelineContext {
         )
     }
 
+    var isNostrEventPreloadSettled: Bool { true }
+    func waitForNostrEventPreload() async {}
     func handlePrivateMessage(
         _ payload: NoisePayload,
         senderPubkey: String,
@@ -156,7 +160,6 @@ extension NostrInboundPipelineContext {
             isSelfCopy: isSelfCopy
         )
     }
-
     func handleNostrGroupInvite(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupKeyUpdate(_ payload: Data, from senderPeerID: PeerID) {}
     func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {}
@@ -192,6 +195,14 @@ extension ChatViewModel {
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool {
         deduplicationService.hasProcessedNostrEvent(eventID)
+    }
+
+    var isNostrEventPreloadSettled: Bool {
+        deduplicationService.isNostrEventPreloadSettled
+    }
+
+    func waitForNostrEventPreload() async {
+        await deduplicationService.waitForNostrEventPreload()
     }
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
@@ -290,6 +301,7 @@ extension ChatViewModel {
 final class NostrInboundPipeline: @unchecked Sendable {
     private weak var context: (any NostrInboundPipelineContext)?
     private let presence: GeoPresenceTracker
+    private let peerInteropStore: NostrPeerInteropStore
     private var geoEventLogCount = 0
 
     /// Monotonic panic-wipe generation for this pipeline. A panic wipe clears
@@ -310,9 +322,14 @@ final class NostrInboundPipeline: @unchecked Sendable {
         inFlightGiftWrapIDs.removeAll()
     }
 
-    init(context: any NostrInboundPipelineContext, presence: GeoPresenceTracker) {
+    init(
+        context: any NostrInboundPipelineContext,
+        presence: GeoPresenceTracker,
+        peerInteropStore: NostrPeerInteropStore = .shared
+    ) {
         self.context = context
         self.presence = presence
+        self.peerInteropStore = peerInteropStore
     }
 
     /// `isHistoryReplay` marks events relays return from storage before EOSE.
@@ -428,6 +445,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
         let wipeGeneration = self.wipeGeneration
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let resolvedGeohash = geohash ?? context.currentGeohash
+        let shouldAwaitPreload = !context.isNostrEventPreloadSettled
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.decryptAndDeliverGiftWrap(
                 giftWrap,
@@ -436,7 +454,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 geohash: resolvedGeohash,
                 wipeGeneration: wipeGeneration,
                 keyCacheGeneration: keyCacheGeneration,
-                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
+                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified,
+                shouldAwaitPreload: shouldAwaitPreload
             )
         }
     }
@@ -453,6 +472,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
 
         let wipeGeneration = self.wipeGeneration
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
+        let shouldAwaitPreload = !context.isNostrEventPreloadSettled
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.decryptAndDeliverGiftWrap(
                 giftWrap,
@@ -461,7 +481,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 geohash: nil,
                 wipeGeneration: wipeGeneration,
                 keyCacheGeneration: keyCacheGeneration,
-                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified
+                outerSignatureAlreadyVerified: outerSignatureAlreadyVerified,
+                shouldAwaitPreload: shouldAwaitPreload
             )
         }
     }
@@ -471,6 +492,10 @@ final class NostrInboundPipeline: @unchecked Sendable {
         outerSignatureAlreadyVerified: Bool = false
     ) async {
         guard let context else { return }
+        let needsPreloadWait = await MainActor.run { !context.isNostrEventPreloadSettled }
+        if needsPreloadWait {
+            await context.waitForNostrEventPreload()
+        }
         let preDecrypt: (identity: NostrIdentity, wipeGeneration: UInt64, keyCacheGeneration: UInt64)? = await MainActor.run {
             guard !context.hasProcessedNostrEvent(giftWrap.id),
                   self.inFlightGiftWrapIDs.insert(giftWrap.id).inserted else { return nil }
@@ -501,9 +526,23 @@ final class NostrInboundPipeline: @unchecked Sendable {
         geohash: String?,
         wipeGeneration: UInt64,
         keyCacheGeneration: UInt64,
-        outerSignatureAlreadyVerified: Bool
+        outerSignatureAlreadyVerified: Bool,
+        shouldAwaitPreload: Bool = false
     ) async {
         guard let context else { return }
+        if shouldAwaitPreload {
+            await context.waitForNostrEventPreload()
+            let shouldProceed = await MainActor.run {
+                guard self.wipeGeneration == wipeGeneration,
+                      !context.hasProcessedNostrEvent(giftWrap.id) else {
+                    self.inFlightGiftWrapIDs.remove(giftWrap.id)
+                    return false
+                }
+                return true
+            }
+            guard shouldProceed else { return }
+        }
+
         func finishRecordingIfValid() async -> Bool {
             await MainActor.run {
                 self.inFlightGiftWrapIDs.remove(giftWrap.id)
@@ -572,12 +611,12 @@ final class NostrInboundPipeline: @unchecked Sendable {
                     }
                     peerPubkey = targetPeer
                     if let hintedMode = decrypted.selfCopyPeerWireMode,
-                       NostrPeerInteropStore.shared.mode(forPubkeyHex: peerPubkey) == nil {
-                        NostrPeerInteropStore.shared.recordMode(hintedMode, forPubkeyHex: peerPubkey)
+                       peerInteropStore.mode(forPubkeyHex: peerPubkey) == nil {
+                        peerInteropStore.recordMode(hintedMode, forPubkeyHex: peerPubkey)
                     }
                 } else {
                     peerPubkey = senderPubkey.lowercased()
-                    NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
+                    peerInteropStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
                 }
 
                 let messageID: String
@@ -618,7 +657,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 return
             } else {
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2
-                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: senderPubkey)
+                peerInteropStore.recordMode(mode, forPubkeyHex: senderPubkey)
             }
         }
 
