@@ -99,6 +99,8 @@ final class EncryptedHistoryStore: ObservableObject {
         var geoDMGeohashByPeerID: [String: String]
         var nostrWireModesByPubkey: [String: String]
         var sentReadReceipts: [String]
+        /// The subset of `sentReadReceipts` whose READ was withheld, never sent.
+        var withheldReadReceipts: [String]
         var deletedMessageIDs: [String]
         var deletedBeforeByKey: [String: Date]
 
@@ -111,6 +113,7 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: [String: String] = [:],
             nostrWireModesByPubkey: [String: String] = [:],
             sentReadReceipts: [String] = [],
+            withheldReadReceipts: [String] = [],
             deletedMessageIDs: [String] = [],
             deletedBeforeByKey: [String: Date] = [:]
         ) {
@@ -122,6 +125,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
             self.nostrWireModesByPubkey = nostrWireModesByPubkey
             self.sentReadReceipts = sentReadReceipts
+            self.withheldReadReceipts = withheldReadReceipts
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedBeforeByKey = deletedBeforeByKey
         }
@@ -135,6 +139,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case geoDMGeohashByPeerID
             case nostrWireModesByPubkey
             case sentReadReceipts
+            case withheldReadReceipts
             case deletedMessageIDs
             case deletedBeforeByKey
         }
@@ -149,6 +154,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
             self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
             self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []
+            self.withheldReadReceipts = try container.decodeIfPresent([String].self, forKey: .withheldReadReceipts) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
         }
@@ -206,6 +212,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let onTimerBecameEphemeral: () -> Void
     private let persistenceEnabledProvider: () -> Bool
     private nonisolated let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
@@ -242,6 +249,7 @@ final class EncryptedHistoryStore: ObservableObject {
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        onTimerBecameEphemeral: @escaping () -> Void = {},
         persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.persistPrivateHistory },
         notificationCenter: NotificationCenter = .default,
         readData: (@Sendable (URL) throws -> Data)? = nil
@@ -254,6 +262,7 @@ final class EncryptedHistoryStore: ObservableObject {
             fileName: "private-chats.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
         self.notificationCenter = notificationCenter
         self.readData = readData
@@ -281,11 +290,38 @@ final class EncryptedHistoryStore: ObservableObject {
     }
 
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {
             timers.removeValue(forKey: peerID)
         } else {
             timers[peerID] = timer
         }
+        if becameEphemeral {
+            onTimerBecameEphemeral()
+        }
+    }
+
+    /// Returns `true` when the currently selected private/group conversation is
+    /// RAM-only (`.ephemeral`), or when any `.ephemeral` conversation currently
+    /// holds in-memory messages (whose latest preview appears in the Chats inbox).
+    /// Also `true` while persisted timers are not loaded yet: until then every
+    /// timer reads `.off`, so this fails closed.
+    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+        if isLoadInFlight || loadUnavailable {
+            return true
+        }
+        if let selected = conversations.selectedPrivatePeerID,
+           timer(for: selected) == .ephemeral {
+            return true
+        }
+        for (id, conversation) in conversations.conversationsByID {
+            guard !conversation.messages.isEmpty,
+                  case .direct(let handle) = id else { continue }
+            if timer(for: handle.routingPeerID) == .ephemeral {
+                return true
+            }
+        }
+        return false
     }
 
     /// Moves a disappearing timer when a conversation migrates from one peer ID
@@ -580,6 +616,7 @@ final class EncryptedHistoryStore: ObservableObject {
         geoDMGeohashByPeerID: [PeerID: String] = [:],
         nostrWireModesByPubkey: [String: String] = [:],
         sentReadReceipts: Set<String> = [],
+        withheldReadReceipts: Set<String> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -596,6 +633,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     geoDMGeohashByPeerID: geoDMGeohashByPeerID,
                     nostrWireModesByPubkey: nostrWireModesByPubkey,
                     sentReadReceipts: sentReadReceipts,
+                    withheldReadReceipts: withheldReadReceipts,
                     now: now
                 )
             }
@@ -615,6 +653,7 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: nostrWireModesByPubkey,
             sentReadReceipts: sentReadReceipts,
+            withheldReadReceipts: withheldReadReceipts,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -626,6 +665,7 @@ final class EncryptedHistoryStore: ObservableObject {
         geoDMGeohashByPeerID: [PeerID: String],
         nostrWireModesByPubkey: [String: String],
         sentReadReceipts: Set<String>,
+        withheldReadReceipts: Set<String>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -692,6 +732,7 @@ final class EncryptedHistoryStore: ObservableObject {
         // Only seal read-receipt IDs for retained non-ephemeral messages so
         // RAM-only or disappeared chats never leak message IDs onto disk.
         let retainedReadReceipts = sentReadReceipts.intersection(persistedMessageIDs).sorted()
+        let retainedWithheldReceipts = withheldReadReceipts.intersection(persistedMessageIDs).sorted()
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
@@ -706,6 +747,7 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: mappedGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
+            withheldReadReceipts: retainedWithheldReceipts,
             deletedMessageIDs: deletedMessageIDs,
             deletedBeforeByKey: activeDeletedBefore
         )
@@ -866,6 +908,7 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
         let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
         let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
+        let keptWithheldReceipts = snapshot.withheldReadReceipts.filter { retainedIDs.contains($0) }
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
         let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
@@ -881,6 +924,7 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: keptGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: keptReadReceipts,
+            withheldReadReceipts: keptWithheldReceipts,
             deletedMessageIDs: keptDeletedIDs,
             deletedBeforeByKey: keptDeletedBefore
         )
@@ -933,6 +977,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
         let mergedUnread = Array(Set(disk.unreadPeerIDs).union(live.unreadPeerIDs))
         let mergedReceipts = Array(Set(disk.sentReadReceipts).union(live.sentReadReceipts)).sorted()
+        let mergedWithheld = Array(Set(disk.withheldReadReceipts).union(live.withheldReadReceipts)).sorted()
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
         var mergedDeletedBefore = disk.deletedBeforeByKey
         for (k, v) in live.deletedBeforeByKey {
@@ -948,6 +993,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 geoDMGeohashByPeerID: mergedGeo,
                 nostrWireModesByPubkey: mergedModes,
                 sentReadReceipts: mergedReceipts,
+                withheldReadReceipts: mergedWithheld,
                 deletedMessageIDs: mergedDeletedIDs,
                 deletedBeforeByKey: mergedDeletedBefore
             ),
@@ -975,13 +1021,18 @@ final class EncryptedHistoryStore: ObservableObject {
     // MARK: - Internals
 
     private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
+        var introducedEphemeral = false
         for (rawPeerID, timer) in stored where timer != .off {
             let peerID = PeerID(str: rawPeerID)
-            if let existing = timers[peerID] {
-                timers[peerID] = DisappearingTimer.stricter(existing, timer)
-            } else {
-                timers[peerID] = timer
+            let previous = timers[peerID] ?? .off
+            let next = previous == .off ? timer : DisappearingTimer.stricter(previous, timer)
+            timers[peerID] = next
+            if next == .ephemeral && previous != .ephemeral {
+                introducedEphemeral = true
             }
+        }
+        if introducedEphemeral {
+            onTimerBecameEphemeral()
         }
     }
 

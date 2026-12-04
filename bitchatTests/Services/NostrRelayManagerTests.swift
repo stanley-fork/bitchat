@@ -1,5 +1,6 @@
 import Combine
 import os
+import Tor
 import XCTest
 @testable import bitchat
 
@@ -2283,6 +2284,160 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func test_torReady_promotedTrackerWaitsForTheREQWhenTheFirstConnectFails() async throws {
+        let relayURL = "wss://tor-eose-first-fail.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        context.sessionFactory.pingErrorByURL[relayURL] = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-first-fail",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        // Tor is ready, but the first connect fails before the REQ is sent.
+        context.torWaiter.resolve(true)
+        let fallback = TransportConfig.nostrSubscriptionEOSEFallbackSeconds
+        let reconnectScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay < fallback }
+        }
+        XCTAssertTrue(reconnectScheduled)
+        // No relay got the REQ, so stored events have not ended.
+        XCTAssertEqual(eoseCount, 0)
+
+        // The reconnect sends the REQ, and that relay's EOSE completes the tracker.
+        context.sessionFactory.pingErrorByURL[relayURL] = nil
+        let reconnect = try XCTUnwrap(context.scheduler.scheduled.first { $0.delay < fallback })
+        context.scheduler.runFirst(matchingDelay: reconnect.delay)
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+        XCTAssertEqual(eoseCount, 0)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-first-fail")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_torReady_promotedTrackerDropsItsRelayOnceTheREQWasSent() async throws {
+        let relayURL = "wss://tor-eose-sent-then-drop.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-sent",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        context.torWaiter.resolve(true)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let sent = await waitUntil { connection.sentStrings.count == 1 }
+        XCTAssertTrue(sent)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // A relay that got the REQ and then drops must not hold the callback.
+        connection.fail(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_torReady_promotedTrackerKeepsItsRelayWhenTheREQSendFails() async {
+        let relayURL = "wss://tor-eose-send-fail.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        context.sessionFactory.sendErrorByURL[relayURL] = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-send-fail",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        context.torWaiter.resolve(true)
+        let attempted = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(attempted)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // The write failed, so the relay never got the REQ.
+        XCTAssertEqual(eoseCount, 0)
+    }
+
+    func test_torReady_promotedTrackerKeepsItsRelayWhenItDropsWithTheREQSendPending() async throws {
+        let relayURL = "wss://tor-eose-send-pending.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-send-pending",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        // The connection exists at once; the REQ goes out on a later tick.
+        context.torWaiter.resolve(true)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+        let sending = await waitUntil { connection.sentStrings.count == 1 }
+        XCTAssertTrue(sending)
+        // A second subscription flushes the pool again while the first write
+        // is still pending.
+        context.manager.subscribe(filter: makeFilter(), id: "geo-other", relayUrls: [relayURL], handler: { _ in })
+
+        connection.fail(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        let fallback = TransportConfig.nostrSubscriptionEOSEFallbackSeconds
+        let reconnectScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay < fallback }
+        }
+        XCTAssertTrue(reconnectScheduled)
+        XCTAssertEqual(eoseCount, 0)
+
+        // The reconnect sends the REQ, and that relay's EOSE completes the tracker.
+        let reconnect = try XCTUnwrap(context.scheduler.scheduled.first { $0.delay < fallback })
+        context.scheduler.runFirst(matchingDelay: reconnect.delay)
+        let resent = await waitUntil {
+            let latest = context.sessionFactory.latestConnection(for: relayURL)
+            return latest !== connection
+                && latest?.sentStrings.contains { $0.contains("geo-send-pending") } == true
+        }
+        XCTAssertTrue(resent)
+        XCTAssertEqual(eoseCount, 0)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-send-pending")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
         let relayURL = "wss://panic-connected.example"
         let context = makeContext(permission: .denied)
@@ -3468,6 +3623,126 @@ final class NostrRelayManagerTests: XCTestCase {
         })
     }
 
+    func test_torDMRelayFailures_rotateCircuitAndRestartStalledTorAfterConsecutiveWaves() async {
+        var rotatedContexts: [TorURLSession.IsolationContext] = []
+        var stalledTorRestarts = 0
+        let context = makeContext(
+            permission: .authorized,
+            activationAllowed: false,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            rotateSessionForContext: { rotatedContexts.append($0) },
+            restartTorForStalledCircuits: { stalledTorRestarts += 1 }
+        )
+
+        let timeoutError = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = timeoutError
+        }
+        context.activationAllowed.value = true
+
+        // Wave 1: all standing DM relays fail over Tor -> rotates `.nostrDM` circuit once.
+        context.manager.connect()
+        let wave1Rotated = await waitUntil {
+            rotatedContexts == [.nostrDM] && context.scheduler.scheduled.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(wave1Rotated)
+        XCTAssertEqual(stalledTorRestarts, 0)
+
+        // Wave 2 (staggered): first relay failing alone must NOT prematurely rotate or restart Arti.
+        context.scheduler.runNext()
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(rotatedContexts.count, 1)
+        XCTAssertEqual(stalledTorRestarts, 0)
+
+        // Once the remaining standing DM relays fail on the rotated circuit while Tor still claims ready ->
+        // rotates circuit and triggers a rate-limited Arti restart to heal blackholed guard sockets.
+        let remainingWave1Retries = self.expectedDefaultRelayCount - 1
+        for _ in 0..<remainingWave1Retries {
+            context.scheduler.runNext()
+        }
+        let torRestarted = await waitUntil {
+            rotatedContexts.count == 2 && stalledTorRestarts == 1
+        }
+        XCTAssertTrue(torRestarted)
+    }
+
+    func test_sendEventImmediately_kicksRecoveryWhenAllDMRelaysFailedOrDisconnected() async throws {
+        var rotatedContexts: [TorURLSession.IsolationContext] = []
+        let context = makeContext(
+            permission: .authorized,
+            activationAllowed: false,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            rotateSessionForContext: { rotatedContexts.append($0) }
+        )
+
+        // Mark all standing DM relays failed with DNS errors so no reconnect timer is imminent.
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        context.activationAllowed.value = true
+        context.manager.connect()
+        let allFailed = await waitUntil {
+            !context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount &&
+            context.manager.relays.allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts }
+        }
+        XCTAssertTrue(allFailed)
+
+        // Network recovers; user sends a DM while relays are all dead.
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = nil
+        }
+        let rotationsBeforeSend = rotatedContexts.count
+        let event = try makeSignedEvent(content: "wake relays")
+        var acceptedResults: [Bool] = []
+        context.manager.sendEventImmediately(event, isolationContext: .nostrDM) {
+            acceptedResults.append($0)
+        }
+
+        XCTAssertEqual(acceptedResults, [false])
+        let recovered = await waitUntil {
+            context.manager.isDMRelayConnected && rotatedContexts.count > rotationsBeforeSend
+        }
+        XCTAssertTrue(recovered)
+    }
+
+    func test_standingDefaultDMRelay_schedulesCooldownRecoveryAfterPermanentDNSFailure() async {
+        let context = makeContext(permission: .authorized, activationAllowed: false)
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        context.activationAllowed.value = true
+
+        context.manager.connect()
+        let cooldownScheduled = await waitUntil {
+            context.manager.relays.count == self.expectedDefaultRelayCount &&
+            context.manager.relays.allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts } &&
+            context.scheduler.scheduled.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(cooldownScheduled)
+        XCTAssertTrue(context.scheduler.scheduled.allSatisfy { $0.delay >= TransportConfig.nostrRelayFailureCooldownSeconds })
+
+        // When cooldown elapses and DNS heals, standing DM relays recover automatically.
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = nil
+        }
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrRelayFailureCooldownSeconds + 2)
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+        let reconnected = await waitUntil {
+            context.manager.isDMRelayConnected
+        }
+        XCTAssertTrue(reconnected)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -3479,7 +3754,10 @@ final class NostrRelayManagerTests: XCTestCase {
         notificationCenter: NotificationCenter = NotificationCenter(),
         customRelays: MutableRelayList = MutableRelayList(urls: []),
         hasFollowedAuthorsSubject: CurrentValueSubject<Bool, Never>? = nil,
-        jitterUnit: @escaping () -> Double = { 0.5 } // 0.5 -> jitter factor 1.0 (no jitter)
+        jitterUnit: @escaping () -> Double = { 0.5 }, // 0.5 -> jitter factor 1.0 (no jitter)
+        rotateSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil,
+        ensureTorRunning: (() -> Void)? = nil,
+        restartTorForStalledCircuits: (() -> Void)? = nil
     ) -> RelayManagerTestContext {
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>(favorites)
@@ -3510,7 +3788,10 @@ final class NostrRelayManagerTests: XCTestCase {
                 notificationCenter: notificationCenter,
                 customRelays: { customRelays.urls },
                 hasFollowedAuthors: { hasFollowedAuthorsSubject?.value ?? false },
-                hasFollowedAuthorsPublisher: hasFollowedAuthorsSubject?.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+                hasFollowedAuthorsPublisher: hasFollowedAuthorsSubject?.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher(),
+                rotateSessionForContext: rotateSessionForContext,
+                ensureTorRunning: ensureTorRunning,
+                restartTorForStalledCircuits: restartTorForStalledCircuits
             )
         )
         return RelayManagerTestContext(
