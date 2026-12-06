@@ -33,7 +33,6 @@ protocol GeohashSubscriptionContext: AnyObject {
     func refreshVisibleMessages(from channel: ChannelID?)
     func addPublicSystemMessage(_ content: String)
     func addGeohashSystemMessage(_ content: String, geohash: String)
-    func drainPendingGeohashSystemMessages() -> [String]
 
     // MARK: Nostr identity & dedup
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -257,12 +256,6 @@ final class GeohashSubscriptionManager {
 
         case .location:
             context.refreshVisibleMessages(from: channel)
-        }
-
-        if case .location = channel {
-            for content in context.drainPendingGeohashSystemMessages() {
-                context.addPublicSystemMessage(content)
-            }
         }
 
         let relayManager = relayManager(for: context)
@@ -594,16 +587,22 @@ final class GeohashSubscriptionManager {
             category: .nostr
         )
 
-        let filter = NostrFilter.giftWrapsFor(
-            pubkey: currentIdentity.publicKeyHex,
-            since: Date().addingTimeInterval(-TransportConfig.nostrNIP59SubscribeLookbackSeconds)
-        )
+        let filter = Self.accountInboxFilter(pubkey: currentIdentity.publicKeyHex)
 
         context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages", isolationContext: .nostrDM) { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
+    }
+
+    /// The account DM / group gift-wrap filter. Internal so tests can pin the window.
+    static func accountInboxFilter(pubkey: String, now: Date = Date()) -> NostrFilter {
+        NostrFilter.giftWrapsFor(
+            pubkey: pubkey,
+            since: now.addingTimeInterval(-TransportConfig.nostrNIP59SubscribeLookbackSeconds),
+            limit: TransportConfig.nostrAccountInboxFetchLimit
+        )
     }
 
     /// Re-registers the account DM / group gift-wrap subscription when

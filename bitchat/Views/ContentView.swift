@@ -105,6 +105,9 @@ struct ContentView: View {
     @State private var publicSearchMatchIndex: Int? = nil
     @State private var publicSearchJumpNonce = 0
     @State private var publicSearchTask: Task<Void, Never>?
+    /// Set by a query change and kept until a search task runs, so a
+    /// timeline refresh that replaces that task still jumps to the newest match.
+    @State private var publicSearchPendingJump = false
 
     private let shouldPersistSelection: Bool
 
@@ -308,6 +311,7 @@ struct ContentView: View {
             publicSearchQuery = ""
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             sharedContentImportModel.updateDestination(sharedContentDestination)
             switch newChannel {
             case .mesh:
@@ -348,6 +352,7 @@ struct ContentView: View {
             publicSearchQuery = ""
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             if shouldPersistSelection {
                 AppRootTab.persist(newTab)
             }
@@ -943,7 +948,13 @@ struct ContentView: View {
             // horizontal fold; composer resting flat below the crease.
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: false)
+                    headerView(
+                        onBack: onBack,
+                        placeTitle: placeTitle,
+                        placeMode: modeBinding,
+                        isLocationRoom: placeChannel != nil,
+                        isBookSplit: false
+                    )
                     publicMessageList
                         .background(usesGlassLayout ? Color.clear : palette.background)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -975,7 +986,13 @@ struct ContentView: View {
                 }
             }
             .overlay(alignment: .top) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
+                headerView(
+                    onBack: onBack,
+                    placeTitle: placeTitle,
+                    placeMode: modeBinding,
+                    isLocationRoom: placeChannel != nil,
+                    isBookSplit: splitLayout != nil
+                )
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { height in
@@ -998,7 +1015,13 @@ struct ContentView: View {
             }
         } else {
             VStack(spacing: 0) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
+                headerView(
+                    onBack: onBack,
+                    placeTitle: placeTitle,
+                    placeMode: modeBinding,
+                    isLocationRoom: placeChannel != nil,
+                    isBookSplit: splitLayout != nil
+                )
 
                 if let placeChannel, isShowingPlaceFeed {
                     PlaceFeedView(
@@ -1037,19 +1060,25 @@ struct ContentView: View {
         guard isPublicSearchPresented, !trimmed.isEmpty else {
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             return
+        }
+        if jumpToLatest {
+            publicSearchPendingJump = true
         }
         let previousActiveID = activePublicSearchMessageID
         publicSearchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isPublicSearchPresented else { return }
+            let shouldJump = publicSearchPendingJump
+            publicSearchPendingJump = false
             let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
                 MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: query)
             } ?? []
             publicSearchMatches = latest
             if latest.isEmpty {
                 publicSearchMatchIndex = nil
-            } else if jumpToLatest {
+            } else if shouldJump {
                 publicSearchMatchIndex = latest.count - 1
                 publicSearchJumpNonce &+= 1
             } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
@@ -1064,9 +1093,15 @@ struct ContentView: View {
         onBack: (() -> Void)?,
         placeTitle: String?,
         placeMode: Binding<PlaceRoomMode>?,
+        isLocationRoom: Bool,
         isBookSplit: Bool = false
     ) -> some View {
         let matches = publicSearchMatches
+        let connectivityIssue = ConnectivityIssue.resolve(
+            bluetoothState: appChromeModel.bluetoothState,
+            torBlocked: appChromeModel.torBlocked,
+            torTransientStatus: isLocationRoom ? appChromeModel.torTransientStatus : nil
+        )
         return VStack(spacing: 0) {
             ContentHeaderView(
                 showSidebar: $showSidebar,
@@ -1084,6 +1119,7 @@ struct ContentView: View {
                             publicSearchQuery = ""
                             publicSearchMatches = []
                             publicSearchMatchIndex = nil
+                            publicSearchPendingJump = false
                         }
                     }
                 },
@@ -1141,6 +1177,7 @@ struct ContentView: View {
                             publicSearchQuery = ""
                             publicSearchMatches = []
                             publicSearchMatchIndex = nil
+                            publicSearchPendingJump = false
                         }
                     }
                 )
@@ -1158,13 +1195,12 @@ struct ContentView: View {
                 ConnectivityStatusBanner(issue: .panicWipeBlocked)
             }
 
-            if let issue = ConnectivityIssue.resolve(
-                bluetoothState: appChromeModel.bluetoothState,
-                torBlocked: appChromeModel.torBlocked
-            ) {
+            if let issue = connectivityIssue {
                 ConnectivityStatusBanner(issue: issue)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: connectivityIssue)
     }
 
     private var glassTopContentInset: CGFloat {
