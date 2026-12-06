@@ -10,6 +10,7 @@ import BitLogger
 struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.appTheme) private var theme
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @Environment(\.topCornerClearance) private var cornerClearance
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette var palette
@@ -23,6 +24,7 @@ struct AppInfoView: View {
     @ObservedObject private var pushWakeupService = PushWakeupService.shared
     #endif
     @ObservedObject private var cashuWallet = CashuWalletStore.shared
+    @ObservedObject private var triBandRadio = TriBandRadioCoordinator.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -53,6 +55,7 @@ struct AppInfoView: View {
     @State private var debugLogCount: Int = SecureLogger.bufferedEntryCount
     #endif
     @State private var showCashuWalletSheet = false
+    @State private var showTriBandRadioSheet = false
     @State private var showIdentitySyncSheet = false
     #if os(iOS)
     @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
@@ -124,7 +127,7 @@ struct AppInfoView: View {
         case info
     }
 
-    private static let selectedPaneStorageKey = "appInfo.selectedPane"
+    static let selectedPaneStorageKey = "appInfo.selectedPane"
 
     /// Overwrites the remembered pane so the next presentation opens there.
     /// `selectedPane` is sticky by design; a caller whose control promises a
@@ -183,16 +186,45 @@ struct AppInfoView: View {
         }
 
         return HStack(spacing: 0) {
-            splitPane(topBar: leadingBar) {
-                settingsContent
+            Group {
+                if usesVerticalChromeRail {
+                    VStack(spacing: 0) {
+                        CompactRailTitleHeader(
+                            title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
+                        )
+                        .stealthTripleTapPanicWipe {
+                            onTripleTapPanic?()
+                        }
+                        ScrollView {
+                            settingsContent
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .hideTopScrollEdgeEffect()
+                    }
+                } else {
+                    splitPane(topBar: leadingBar) {
+                        settingsContent
+                    }
+                }
             }
             .frame(width: layout.leadingWidth)
             .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
 
             ContentColumnGap(width: layout.gapWidth)
 
-            splitPane(topBar: trailingBar) {
-                infoContent
+            Group {
+                if usesVerticalChromeRail {
+                    ScrollView {
+                        infoContent
+                            .padding(.top, 4)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .hideTopScrollEdgeEffect()
+                } else {
+                    splitPane(topBar: trailingBar) {
+                        infoContent
+                    }
+                }
             }
             .frame(width: layout.trailingWidth)
             .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
@@ -271,7 +303,23 @@ struct AppInfoView: View {
         .scrollDismissesKeyboard(.interactively)
 
         return Group {
-            if theme.usesGlassChrome {
+            if usesVerticalChromeRail {
+                VStack(spacing: 0) {
+                    if selectedPane == .settings {
+                        CompactRailTitleHeader(
+                            title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
+                        )
+                        .stealthTripleTapPanicWipe {
+                            onTripleTapPanic?()
+                        }
+                    }
+                    ScrollView {
+                        paneContent
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .hideTopScrollEdgeEffect()
+                }
+            } else if theme.usesGlassChrome {
                 scrollBody
                     .contentMargins(.top, floatingTopInset, for: .scrollContent)
                     .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
@@ -728,6 +776,34 @@ struct AppInfoView: View {
 
                     Divider().opacity(0.35)
 
+                    Button {
+                        showTriBandRadioSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: "Tri-Band Radio")
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: TriBandRadioSheetView.activeBandsSummary(for: triBandRadio))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
+                                .foregroundColor(secondaryTextColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().opacity(0.35)
+
                     HStack(spacing: 10) {
                         Image(systemName: "paintbrush.fill")
                             .font(.system(size: 15, weight: .semibold))
@@ -809,6 +885,9 @@ struct AppInfoView: View {
             }
             .sheet(isPresented: $showCashuWalletSheet) {
                 CashuWalletSheetView()
+            }
+            .sheet(isPresented: $showTriBandRadioSheet) {
+                TriBandRadioSheetView()
             }
             .sheet(isPresented: $showIdentitySyncSheet) {
                 IdentitySyncSheetView(
