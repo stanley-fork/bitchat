@@ -176,6 +176,7 @@ final class AppRuntime {
 
     private let idBridge: NostrIdentityBridge
     private let dependencies: AppRuntimeDependencies
+    private let userDefaults: UserDefaults
     private var cancellables = Set<AnyCancellable>()
     private var started = false
     private var lastNostrRelayConnectedState = false
@@ -208,14 +209,19 @@ final class AppRuntime {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-            if PrivacyModeSettings.currentMode() == .stealth {
+            if PrivacyModeSettings.currentMode(in: userDefaults) == .stealth {
                 NotificationService.shared.clearNearbyNotificationsForStealth()
             }
             ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
+        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
+           !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            BlossomMediaService.clearEncryptedRemoteMediaCache()
+        }
         let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
         self.dependencies = dependencies
+        self.userDefaults = userDefaults
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
         let locationPresenceStore = LocationPresenceStore()
@@ -248,6 +254,8 @@ final class AppRuntime {
                 peerIdentityStore: peerIdentityStore,
                 locationPresenceStore: locationPresenceStore,
                 locationManager: locationManager,
+                userDefaults: userDefaults,
+                readReceiptsDefaults: userDefaults,
                 nostrTransport: nostrTransport,
                 nostrActivationAllowed: dependencies.activationAllowed
             )
@@ -636,7 +644,7 @@ final class AppRuntime {
 
     func scheduleBackgroundRefreshIfNeeded() {
         guard PushWakeupSettings.isEnabled(),
-              PrivacyModeSettings.mode != .stealth else {
+              PrivacyModeSettings.currentMode(in: userDefaults) != .stealth else {
             return
         }
         let request = BGAppRefreshTaskRequest(identifier: PushWakeupSettings.bgRefreshTaskIdentifier)
@@ -737,7 +745,8 @@ final class AppRuntime {
             backgroundWakeOwnsTorForeground = false
             hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
-            if !PrivacyModeSettings.persistPrivateHistory {
+            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
+               !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
             }
             chatViewModel.setAppActive(false)
@@ -796,9 +805,20 @@ final class AppRuntime {
     }
     #endif
 
+    private static func shouldManageEncryptedMediaCacheForCurrentRuntime() -> Bool {
+        !TestEnvironment.isRunningTests || BlossomMediaCacheTestScope.directoryOverride != nil
+    }
+
     func applicationWillTerminate() {
         cancelForegroundTorReconnectTask()
         chatViewModel.flushPersistedPrivateHistorySynchronously()
+        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
+            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            } else {
+                chatViewModel.invalidateUnpersistedEncryptedRemoteMedia()
+            }
+        }
         chatViewModel.applicationWillTerminate()
     }
 
@@ -852,7 +872,9 @@ final class AppRuntime {
                             markAsRead: false
                         ) ?? targetPeerID
                         chatViewModel.startPrivateChat(with: resolvedPeerID)
-                        if let msgID = handoff.embeddedMessageID ?? handoff.rumorID,
+                        let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                        let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                        if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
                            !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
                             conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
                         }
@@ -1007,7 +1029,9 @@ final class AppRuntime {
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
         if handoff.isBitChatEmbedded == true {
-            let messageID = handoff.embeddedMessageID ?? handoff.rumorID ?? UUID().uuidString
+            let messageID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? UUID().uuidString
             return chatViewModel.ingestPushDecryptedBitChatMessage(
                 messageID: messageID,
                 content: content,
@@ -1018,7 +1042,7 @@ final class AppRuntime {
                 markAsRead: markAsRead
             )
         } else {
-            let rumorID = handoff.rumorID ?? UUID().uuidString
+            let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
             chatViewModel.ingestPushDecryptedStandardNIP17Message(
                 messageID: rumorID,
                 content: content,
