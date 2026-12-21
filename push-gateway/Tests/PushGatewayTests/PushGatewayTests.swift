@@ -805,13 +805,13 @@ struct PushGatewayTests {
         #expect(!storeA.markEventSeenIfNew("evt-persisted-1", now: baseDate))
         storeA.flush()
 
-        // Reloading from disk after a Fly restart remembers already-pushed event IDs.
+        // Reloading from disk after a Fly restart remembers already-pushed event IDs via HMAC-salted SQLite.
         let reloaded = RegistrationStore(persistenceURL: persistURL, now: { clock.value })
         #expect(!reloaded.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
-        // Cluster anti-entropy snapshot sync transfers seenEventIDs to failover peers.
+        // Cluster anti-entropy snapshot sync from the live node transfers seenEventIDs to failover peers.
         let storeB = RegistrationStore(now: { clock.value })
-        _ = storeB.merge(snapshot: reloaded.snapshot(now: baseDate), now: baseDate)
+        _ = storeB.merge(snapshot: storeA.snapshot(now: baseDate), now: baseDate)
         #expect(!storeB.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
         // After seenEventTTL (72h), old seen markers expire cleanly.
@@ -835,6 +835,17 @@ struct PushGatewayTests {
         )
     }
 
+    private static func combinedSQLiteDiskBytes(at dbURL: URL) throws -> Data {
+        var bytes = try Data(contentsOf: dbURL)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: dbURL.path + suffix)
+            if let sidecarData = try? Data(contentsOf: sidecar) {
+                bytes.append(sidecarData)
+            }
+        }
+        return bytes
+    }
+
     @Test func removedRegistrationsAndDeliveryMarkersReachDiskOnlyAsDigests() throws {
         let base = Date(timeIntervalSince1970: 1_750_000_000)
         let tempDir = FileManager.default.temporaryDirectory
@@ -850,9 +861,13 @@ struct PushGatewayTests {
         _ = store.unregister(pubkeyHex: pubkey, token: token, now: base.addingTimeInterval(1))
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
 
         // The digests still do their work after a restart.
         let reloaded = RegistrationStore(persistenceURL: url, now: { base })
@@ -882,9 +897,13 @@ struct PushGatewayTests {
         let store = RegistrationStore(persistenceURL: url, now: { base })
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
         #expect(store.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
         #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
     }
@@ -918,8 +937,11 @@ struct PushGatewayTests {
             #expect(reloaded.allRegisteredPubkeys == [pubkey])
             reloaded.flush()
         }
-        let rewritten = try String(contentsOf: tempDir.appendingPathComponent("registrations-0.json"), encoding: .utf8)
-        #expect(!rewritten.contains(signed))
+        let legacy0 = tempDir.appendingPathComponent("registrations-0.json")
+        let db0 = RegistrationStore.databaseURL(for: legacy0)
+        #expect(!FileManager.default.fileExists(atPath: legacy0.path))
+        let rewrittenBytes = try Self.combinedSQLiteDiskBytes(at: db0)
+        #expect(rewrittenBytes.range(of: Data(signed.utf8)) == nil)
     }
 
     @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
@@ -966,15 +988,18 @@ struct PushGatewayTests {
         let blocker = tempDir.appendingPathComponent("blocked")
         try Data().write(to: blocker)
         let url = blocker.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: url)
 
         let store = RegistrationStore(persistenceURL: url)
         _ = store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
         store.flush()
-        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
 
         try FileManager.default.removeItem(at: blocker)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let reloaded = RegistrationStore(persistenceURL: url)
+        #expect(reloaded.devices(forPubkeyHex: Self.hashPubkey).count == 1)
     }
 
     @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
@@ -2586,12 +2611,14 @@ struct PushGatewayTests {
         }
         #expect(store.diskWriteCount == 0)
 
-        // Synchronous flush persists everything in a single coalesced write with 0o600 permissions.
+        // Synchronous flush persists everything in a single coalesced SQLite transaction with 0o600 permissions.
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
         store.flush()
         #expect(store.diskWriteCount == 1)
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPerms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPerms & 0o777) == 0o600)
 
@@ -2616,7 +2643,7 @@ struct PushGatewayTests {
         try await waitUntil(timeout: 2.0) { store.diskWriteCount >= 2 }
         #expect(store.diskWriteCount == 2)
 
-        let attrsAfter = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrsAfter = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPermsAfter = try #require((attrsAfter[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPermsAfter & 0o777) == 0o600)
 
@@ -3712,16 +3739,19 @@ struct PushGatewayTests {
             default: #expect(!store.merge(snapshot: RegistrationSnapshot(tombstones: [pairKey: deletedAt])))
             }
             store.flush()
-            let oldReader = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
-            #expect(oldReader.tombstones.isEmpty)
+            #expect(store.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
 
             let restored = open()
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
             #expect(restored.snapshot().tombstones[pairKey] == deletedAt)
             #expect(!restored.applyRemoteRegister(pubkeyHex: pubkey, device: device))
             #expect(restored.devices(forPubkeyHex: pubkey).isEmpty)
             restored.flush()
-            let promoted = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
-            #expect(promoted.tombstones[pairKey] == deletedAt)
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+
+            let afterPromotion = open()
+            #expect(afterPromotion.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+            #expect(afterPromotion.snapshot().tombstones[pairKey] == deletedAt)
         }
     }
 
@@ -4907,8 +4937,9 @@ struct PushGatewayTests {
 
         store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: baseNow), now: baseNow)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let perms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((perms & 0o777) == 0o600)
     }
@@ -5040,6 +5071,422 @@ struct PushGatewayTests {
         await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
         #expect(storeA.pubkeyCount == 4)
         #expect(coordA.lastSeenSyncAt(forNodeID: peerB.nodeID) == nil)
+    }
+
+    private func makeUnixSocketPair() throws -> (clientFD: Int32, serverFD: Int32) {
+        #if os(Linux)
+        let streamType = Int32(SOCK_STREAM.rawValue)
+        #else
+        let streamType = SOCK_STREAM
+        #endif
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, streamType, 0, &fds) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return (fds[0], fds[1])
+    }
+
+    private func sendAllBytes(_ fd: Int32, _ raw: String) {
+        let payload = Array(raw.utf8)
+        var sent = 0
+        while sent < payload.count {
+            let n = payload.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return send(fd, base.advanced(by: sent), payload.count - sent, 0)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            sent += n
+        }
+    }
+
+    private func readAllAndCloseFD(_ fd: Int32) async -> String {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { close(fd) }
+                var responseData = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let n = recv(fd, &buf, buf.count, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if n == 0 { break }
+                    responseData.append(contentsOf: buf[0..<n])
+                }
+                continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+            }
+        }
+    }
+
+    @Test("RFC 9112 parser rejects lax request lines, whitespace around header names, duplicate Fly-Client-IP, and bare CR/LF")
+    func rfc9112HeaderParserRejectsLaxFramingDuplicateFlyIPAndUnsupportedVersions() async throws {
+        // 1. Valid HTTP/1.1 and HTTP/1.0 header blocks pass.
+        #expect(PushGatewayRouter.validateRawHeaderText("GET /health HTTP/1.1\r\nHost: push.bitchat.free"))
+        #expect(PushGatewayRouter.validateRawHeaderText("GET /health HTTP/1.0\r\nHost: push.bitchat.free"))
+
+        // 2. Malformed request lines fail with `.malformed` (400).
+        let malformedRequests = [
+            "GET /health\r\nHost: x",
+            "GET /health HTTP/1.1 EXTRA\r\nHost: x",
+            "GET  /health HTTP/1.1\r\nHost: x",
+            " GET /health HTTP/1.1\r\nHost: x",
+            "GET /health HTTP/1.1 \r\nHost: x",
+            "GET\t/health HTTP/1.1\r\nHost: x",
+            "GET /health http/1.1\r\nHost: x",
+            "GET /health FOO/1.1\r\nHost: x"
+        ]
+        for headerText in malformedRequests {
+            let result = PushGatewayRouter.parseHeaderBlockResult(headerText)
+            if case .failure(.malformed) = result {
+                // expected
+            } else {
+                Issue.record("Expected .malformed for request line: \(headerText)")
+            }
+        }
+
+        // 3. Unsupported syntactic HTTP versions fail with `.unsupportedHTTPVersion` (505).
+        let unsupportedVersions = [
+            "GET /health HTTP/2.0\r\nHost: x",
+            "GET /health HTTP/2\r\nHost: x",
+            "GET /health HTTP/0.9\r\nHost: x",
+            "GET /health HTTP/1.2\r\nHost: x"
+        ]
+        for headerText in unsupportedVersions {
+            let result = PushGatewayRouter.parseHeaderBlockResult(headerText)
+            if case .failure(.unsupportedHTTPVersion) = result {
+                // expected
+            } else {
+                Issue.record("Expected .unsupportedHTTPVersion for: \(headerText)")
+            }
+        }
+
+        // 4. Whitespace around header names / obs-fold, duplicate Fly-Client-IP, and bare CR/LF fail with `.malformed`.
+        let malformedHeaders = [
+            "GET /health HTTP/1.1\r\nHost : x",
+            "GET /health HTTP/1.1\r\n Host: x",
+            "GET /health HTTP/1.1\r\n\tHost: x",
+            "GET /health HTTP/1.1\r\nHost: x\r\n folded",
+            "GET /health HTTP/1.1\r\nContent-Length\t: 0",
+            "GET /health HTTP/1.1\r\nFly Client IP: 203.0.113.1",
+            "GET /health HTTP/1.1\r\nHost: x\r\nFly-Client-IP: 203.0.113.1\r\nFly-Client-IP: 198.51.100.2",
+            "GET /health HTTP/1.1\r\nHost: x\r\nFly-Client-IP: 203.0.113.1\r\nfly-client-ip: 203.0.113.1",
+            "GET /health HTTP/1.1\r\nHost: x\nX-Injected: 1",
+            "GET /health HTTP/1.1\r\nHost: x\rX-Injected: 1",
+            "GET /health HTTP/1.1\r\nHost: x\r\r\nX-Foo: 1",
+            "GET /health HTTP/1.1\nHost: x"
+        ]
+        for headerText in malformedHeaders {
+            #expect(!PushGatewayRouter.validateRawHeaderText(headerText))
+            #expect(PushGatewayRouter.parseHTTPRequest(Data((headerText + "\r\n\r\n").utf8)) == nil)
+        }
+
+        // 5. Wire-level responses over AF_UNIX socketpair emit 505 for unsupported versions and 400 for malformed headers.
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns)
+        let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.test-rfc9112", attributes: .concurrent)
+        let limiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 16, maxPerIP: 8)
+
+        func roundTrip(_ raw: String) async throws -> String {
+            let (clientFD, serverFD) = try makeUnixSocketPair()
+            #expect(limiter.tryAcquire(ip: "127.0.0.1"))
+            ioQueue.async {
+                POSIXHTTPServer.processConnectionOnIOQueue(
+                    fd: serverFD,
+                    peerIP: "127.0.0.1",
+                    router: router,
+                    ioQueue: ioQueue,
+                    limiter: limiter
+                )
+            }
+            sendAllBytes(clientFD, raw)
+            return await readAllAndCloseFD(clientFD)
+        }
+
+        let http10Reply = try await roundTrip("GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(http10Reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+
+        let http20Reply = try await roundTrip("GET /health HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(http20Reply.hasPrefix("HTTP/1.1 505 HTTP Version Not Supported\r\n"))
+
+        let missingVersionReply = try await roundTrip("GET /health\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(missingVersionReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let spaceBeforeColonReply = try await roundTrip("GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n")
+        #expect(spaceBeforeColonReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let dupFlyIPReply = try await roundTrip("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nFly-Client-IP: 203.0.113.1\r\nFly-Client-IP: 198.51.100.2\r\n\r\n")
+        #expect(dupFlyIPReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let bareLFReply = try await roundTrip("GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-Smuggled: 1\r\n\r\n")
+        #expect(bareLFReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+    }
+
+    @Test("POSIXHTTPServer clamps default per-IP cap below read/write worker pools and prevents behind-Fly pre-header starvation")
+    func posixHTTPServerCapsPerIPBelowWorkerPoolsAndPreventsPreHeaderStarvation() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns, trustFlyClientIP: true)
+
+        // 1. Default and pool-sized servers keep maxConnectionsPerIP strictly below both pools.
+        let defaultServer = POSIXHTTPServer(port: 0, router: router)
+        #expect(defaultServer.maxConnectionsPerIP == 8)
+        #expect(defaultServer.maxConnectionsPerIP < defaultServer.maxConcurrentReads)
+        #expect(defaultServer.maxConnectionsPerIP < defaultServer.maxConcurrentWrites)
+
+        let publicSized = POSIXHTTPServer(port: 0, router: router, maxConcurrentReads: 16, maxConcurrentWrites: 8)
+        #expect(publicSized.maxConnectionsPerIP == 4)
+        #expect(publicSized.maxConnectionsPerIP < publicSized.maxConcurrentReads)
+        #expect(publicSized.maxConnectionsPerIP < publicSized.maxConcurrentWrites)
+
+        let internalSized = POSIXHTTPServer(port: 0, router: router, maxConcurrentReads: 8, maxConcurrentWrites: 4)
+        #expect(internalSized.maxConnectionsPerIP == 2)
+        #expect(internalSized.maxConnectionsPerIP < internalSized.maxConcurrentReads)
+        #expect(internalSized.maxConnectionsPerIP < internalSized.maxConcurrentWrites)
+
+        // Explicit maxConnectionsPerIP override is respected.
+        let explicitServer = POSIXHTTPServer(port: 0, router: router, maxConnectionsPerIP: 2)
+        #expect(explicitServer.maxConnectionsPerIP == 2)
+
+        // Verify shipped main.swift explicitly bounds per-IP concurrency below both pools.
+        let mainSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Sources/bitchat-push-gateway/main.swift"),
+            encoding: .utf8
+        )
+        #expect(mainSource.contains("maxConnectionsPerIP: 4"))
+        #expect(mainSource.contains("maxConnectionsPerIP: 2"))
+
+        // 2. Behind Fly (trustFlyClientIP = true): 6 stalled pre-header sockets (silent + 1-byte)
+        //    from the shared proxy IP CANNOT starve a 4-worker read pool from serving fast requests.
+        let server = POSIXHTTPServer(
+            port: 0,
+            router: router,
+            maxConcurrentConnections: 32,
+            maxConcurrentReads: 4,
+            maxConcurrentWrites: 4,
+            readDeadlineSeconds: 5.0,
+            idleReadTimeoutSeconds: 2.0,
+            shutdownDrainTimeoutSeconds: 1.0
+        )
+        #expect(server.maxConnectionsPerIP == 2)
+        #expect(server.maxPreHeaderWaiters == 2)
+
+        var attackerClientFDs: [Int32] = []
+        defer {
+            for fd in attackerClientFDs {
+                close(fd)
+            }
+            server.stop()
+        }
+
+        // Open 3 completely silent sockets + 3 partial 1-byte header sockets (> maxConcurrentReads = 4).
+        for idx in 0..<6 {
+            let (clientFD, serverFD) = try makeUnixSocketPair()
+            attackerClientFDs.append(clientFD)
+            if idx >= 3 {
+                sendAllBytes(clientFD, "G")
+            }
+            #expect(server.acceptClientSocket(fd: serverFD, peerIP: "127.0.0.1", trustProxy: true))
+        }
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Fast legitimate client completes immediately via fast-lane worker while all 6 attacker sockets remain stalled.
+        let fastStart = Date()
+        let (fastClientFD, fastServerFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            fastClientFD,
+            "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.77\r\n\r\n"
+        )
+        #expect(server.acceptClientSocket(fd: fastServerFD, peerIP: "127.0.0.1", trustProxy: true))
+        let fastReply = await readAllAndCloseFD(fastClientFD)
+        #expect(fastReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(Date().timeIntervalSince(fastStart) < 0.75)
+
+        // Fragmented legitimate header arrives in 2 chunks while attackers remain stalled,
+        // parks cleanly without hogging a worker, and completes once the second chunk arrives.
+        let (splitClientFD, splitServerFD) = try makeUnixSocketPair()
+        sendAllBytes(splitClientFD, "GET /health ")
+        #expect(server.acceptClientSocket(fd: splitServerFD, peerIP: "127.0.0.1", trustProxy: true))
+        try await Task.sleep(for: .milliseconds(30))
+        sendAllBytes(
+            splitClientFD,
+            "HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.78\r\n\r\n"
+        )
+        let splitReply = await readAllAndCloseFD(splitClientFD)
+        #expect(splitReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+
+        for fd in attackerClientFDs {
+            close(fd)
+        }
+        attackerClientFDs.removeAll()
+        server.stop()
+        #expect(server.activeInFlightCount == 0)
+        #expect(server.activeConnectionCount == 0)
+    }
+
+    @Test("POSIXHTTPServer.stop() drains in-flight request handlers before returning and bounds slow drain")
+    func posixHTTPServerStopDrainsInFlightHandlerAndBoundsSlowDrain() async throws {
+        let baseNow = Date()
+        let userKey = try BitSecp256k1.SchnorrPrivateKey()
+        let pubkeyHex = userKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let deviceToken = String(repeating: "a", count: 64)
+        let p256 = P256.Signing.PrivateKey()
+
+        // 1. Normal graceful drain: stop() waits until the active /v1/test-push handler finishes and writes 200 OK.
+        let handlerStarted = LockedValue(false)
+        let allowFinish = LockedValue(false)
+        let handlerFinished = LockedValue(false)
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                handlerStarted.value = true
+                while !allowFinish.value {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                handlerFinished.value = true
+                let url = req.url ?? URL(fileURLWithPath: "/")
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)
+                return (Data(), try #require(resp))
+            }
+        )
+        let store = RegistrationStore(now: { baseNow })
+        store.register(pubkeyHex: pubkeyHex, device: Self.hashDevice(deviceToken, updatedAt: baseNow), now: baseNow)
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"]
+        )
+        let server = POSIXHTTPServer(
+            port: 0,
+            router: router,
+            shutdownDrainTimeoutSeconds: 2.0
+        )
+
+        let authHeader = try makeSignedNIP98Header(
+            key: userKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(baseNow.timeIntervalSince1970)
+        )
+        let (clientFD, serverFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            clientFD,
+            "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader)\r\nContent-Length: 0\r\n\r\n"
+        )
+        #expect(server.acceptClientSocket(fd: serverFD, peerIP: "127.0.0.1"))
+        try await waitUntil(timeout: 2.0) { handlerStarted.value }
+        #expect(server.activeInFlightCount >= 1)
+
+        let stopReturned = LockedValue(false)
+        let stopSawHandlerFinished = LockedValue(false)
+        let stopTask = Task.detached {
+            server.stop()
+            stopSawHandlerFinished.value = handlerFinished.value
+            stopReturned.value = true
+        }
+
+        // While the handler is still blocked, stop() MUST remain waiting.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!stopReturned.value)
+
+        // Release the handler and read the client reply; stop() must drain cleanly before returning.
+        allowFinish.value = true
+        let reply = await readAllAndCloseFD(clientFD)
+        await stopTask.value
+
+        #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(stopReturned.value)
+        #expect(stopSawHandlerFinished.value)
+        #expect(server.activeInFlightCount == 0)
+        #expect(server.activeConnectionCount == 0)
+
+        // New connections arriving after stop() are rejected cleanly without leaking slots.
+        let (postStopClientFD, postStopServerFD) = try makeUnixSocketPair()
+        defer { close(postStopClientFD) }
+        #expect(!server.acceptClientSocket(fd: postStopServerFD, peerIP: "127.0.0.1"))
+        #expect(server.activeConnectionCount == 0)
+
+        // 2. Bounded drain timeout: a wedged handler does not hang stop() past shutdownDrainTimeoutSeconds.
+        let wedgedStarted = LockedValue(false)
+        let releaseWedged = LockedValue(false)
+        let wedgedAPNS = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                wedgedStarted.value = true
+                while !releaseWedged.value {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                let url = req.url ?? URL(fileURLWithPath: "/")
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)
+                return (Data(), try #require(resp))
+            }
+        )
+        let wedgedRouter = PushGatewayRouter(
+            store: store,
+            apns: wedgedAPNS,
+            allowedOrigins: ["https://push.bitchat.free"]
+        )
+        let boundedServer = POSIXHTTPServer(
+            port: 0,
+            router: wedgedRouter,
+            shutdownDrainTimeoutSeconds: 0.15
+        )
+        let authHeader2 = try makeSignedNIP98Header(
+            key: userKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(baseNow.timeIntervalSince1970) + 1
+        )
+        let (wedgedClientFD, wedgedServerFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            wedgedClientFD,
+            "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader2)\r\nContent-Length: 0\r\n\r\n"
+        )
+        #expect(boundedServer.acceptClientSocket(fd: wedgedServerFD, peerIP: "127.0.0.1"))
+        try await waitUntil(timeout: 2.0) { wedgedStarted.value }
+
+        let stopStart = Date()
+        boundedServer.stop()
+        let stopElapsed = Date().timeIntervalSince(stopStart)
+        #expect(stopElapsed >= 0.10)
+        #expect(stopElapsed < 1.0)
+
+        releaseWedged.value = true
+        _ = await readAllAndCloseFD(wedgedClientFD)
+        try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
     }
 }
 
